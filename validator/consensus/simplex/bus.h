@@ -101,8 +101,6 @@ class Bus : public consensus::Bus {
 
   Bus() = default;
 
-  void populate_collator_schedule() override;
-
   std::vector<CertificateRef<Vote>> bootstrap_certificates;
   std::vector<Vote> bootstrap_votes;
 
@@ -123,12 +121,24 @@ struct CandidateResolver {
   static void register_in(td::actor::Runtime&);
 };
 
+struct CandidateBroadcastRelay {
+  static void register_in(td::actor::Runtime&);
+};
+
+struct CollatorProducer {
+  static void register_in(td::actor::Runtime&);
+};
+
 struct StateResolver {
   static void register_in(td::actor::Runtime&);
 };
 
 struct Db {
   static void register_in(td::actor::Runtime&);
+};
+
+struct DefaultCollatorSchedule {
+  static void provide_for(td::actor::Runtime&);
 };
 
 }  // namespace ton::validator::consensus::simplex

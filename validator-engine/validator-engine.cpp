@@ -40,6 +40,7 @@
 #include "td/actor/MultiPromise.h"
 #include "td/actor/PromiseFuture.h"
 #include "td/actor/actor.h"
+#include "td/utils/AsyncFileLog.h"
 #include "td/utils/OptionParser.h"
 #include "td/utils/Random.h"
 #include "td/utils/Status.h"
@@ -48,6 +49,7 @@
 #include "td/utils/TsFileLog.h"
 #include "td/utils/buffer.h"
 #include "td/utils/filesystem.h"
+#include "td/utils/logging.h"
 #include "td/utils/misc.h"
 #include "td/utils/overloaded.h"
 #include "td/utils/port/path.h"
@@ -159,9 +161,8 @@ Config::Config(const ton::ton_api::engine_validator_config &config) {
     }
   }
   for (auto &col : config.collators_) {
-    auto id = ton::adnl::AdnlNodeIdShort{col->adnl_id_};
-    ton::ShardIdFull shard = ton::create_shard_id(col->shard_);
-    config_add_collator(id, shard).ensure();
+    auto id = ton::adnl::AdnlNodeIdShort{col};
+    config_add_collator(id).ensure();
   }
   config_add_full_node_adnl_id(ton::PublicKeyHash{config.fullnode_}).ensure();
 
@@ -188,7 +189,7 @@ Config::Config(const ton::ton_api::engine_validator_config &config) {
       }
     }
     if (config.extraconfig_->collator_node_whitelist_) {
-      collator_node_whiltelist_enabled = config.extraconfig_->collator_node_whitelist_->enabled_;
+      collator_node_whitelist_enabled = config.extraconfig_->collator_node_whitelist_->enabled_;
       for (const auto &id : config.extraconfig_->collator_node_whitelist_->adnl_ids_) {
         collator_node_whitelist.emplace(id);
       }
@@ -261,12 +262,9 @@ ton::tl_object_ptr<ton::ton_api::engine_validator_config> Config::tl() const {
     val_vec.push_back(ton::create_tl_object<ton::ton_api::engine_validator>(
         val.first.tl(), std::move(temp_vec), std::move(adnl_val_vec), val.second.election_date, val.second.expire_at));
   }
-  std::vector<ton::tl_object_ptr<ton::ton_api::engine_collator>> col_vec;
-  for (auto &[col, shards] : collators) {
-    for (auto &shard : shards) {
-      col_vec.push_back(
-          ton::create_tl_object<ton::ton_api::engine_collator>(col.bits256_value(), ton::create_tl_shard_id(shard)));
-    }
+  std::vector<td::Bits256> col_vec;
+  for (auto &col : collators) {
+    col_vec.push_back(col.bits256_value());
   }
 
   std::vector<ton::tl_object_ptr<ton::ton_api::engine_validator_fullNodeSlave>> full_node_slaves_vec;
@@ -286,9 +284,9 @@ ton::tl_object_ptr<ton::ton_api::engine_validator_config> Config::tl() const {
   }
 
   ton::tl_object_ptr<ton::ton_api::engine_validator_collatorNodeWhitelist> collator_node_whitelist_obj = {};
-  if (collator_node_whiltelist_enabled || !collator_node_whitelist.empty()) {
+  if (collator_node_whitelist_enabled || !collator_node_whitelist.empty()) {
     collator_node_whitelist_obj = ton::create_tl_object<ton::ton_api::engine_validator_collatorNodeWhitelist>();
-    collator_node_whitelist_obj->enabled_ = collator_node_whiltelist_enabled;
+    collator_node_whitelist_obj->enabled_ = collator_node_whitelist_enabled;
     for (const auto &id : collator_node_whitelist) {
       collator_node_whitelist_obj->adnl_ids_.push_back(id.bits256_value());
     }
@@ -510,28 +508,22 @@ td::Result<bool> Config::config_add_validator_adnl_id(ton::PublicKeyHash perm_ke
   }
 }
 
-td::Result<bool> Config::config_add_collator(ton::adnl::AdnlNodeIdShort addr, ton::ShardIdFull shard) {
-  if (!shard.is_valid_ext()) {
-    return td::Status::Error(PSTRING() << "invalid shard: " << shard);
+td::Result<bool> Config::config_add_collator(ton::adnl::AdnlNodeIdShort addr) {
+  if (!adnl_ids.contains(addr.pubkey_hash())) {
+    return td::Status::Error(ton::ErrorCode::notready, "to-be-added collator address not in adnl nodes list");
   }
-  auto &shards = collators[addr];
-  if (std::find(shards.begin(), shards.end(), shard) != shards.end()) {
-    return false;
+  if (collators.insert(addr).second) {
+    incref(addr.pubkey_hash());
+    return true;
   }
-  shards.push_back(shard);
-  return true;
+  return false;
 }
 
-td::Result<bool> Config::config_del_collator(ton::adnl::AdnlNodeIdShort addr, ton::ShardIdFull shard) {
-  if (!shard.is_valid_ext()) {
-    return td::Status::Error(PSTRING() << "invalid shard: " << shard);
-  }
-  auto &shards = collators[addr];
-  auto it = std::find(shards.begin(), shards.end(), shard);
-  if (it == shards.end()) {
+td::Result<bool> Config::config_del_collator(ton::adnl::AdnlNodeIdShort addr) {
+  if (collators.erase(addr) == 0) {
     return false;
   }
-  shards.erase(it);
+  decref(addr.pubkey_hash());
   return true;
 }
 
@@ -753,6 +745,9 @@ td::Result<bool> Config::config_del_adnl_addr(ton::PublicKeyHash addr) {
     return td::Status::Error(ton::ErrorCode::error, "adnl addr still in use");
   }
   if (full_node == addr) {
+    return td::Status::Error(ton::ErrorCode::error, "adnl addr still in use");
+  }
+  if (collators.contains(ton::adnl::AdnlNodeIdShort{addr})) {
     return td::Status::Error(ton::ErrorCode::error, "adnl addr still in use");
   }
 
@@ -1318,6 +1313,9 @@ class CheckDhtServerStatusQuery : public td::actor::Actor {
                               std::move(P), td::Timestamp::in(1.0),
                               ton::create_serialize_tl_object<ton::ton_api::dht_getSignedAddressList>());
     }
+    if (pending_ == 0) {
+      finish_query();
+    }
   }
 
   void got_result(td::uint32 idx, bool result) {
@@ -1477,10 +1475,6 @@ void ValidatorEngine::alarm() {
       }
       for (auto &x : to_del) {
         config_.config_del_validator_permanent_key(x);
-        if (!validator_manager_.empty()) {
-          td::actor::send_closure(validator_manager_, &ton::validator::ValidatorManagerInterface::del_permanent_key, x,
-                                  [](td::Result<>) {});
-        }
         if (!full_node_.empty()) {
           td::actor::send_closure(full_node_, &ton::validator::fullnode::FullNode::del_permanent_key, x,
                                   [](td::Result<>) {});
@@ -1643,9 +1637,6 @@ td::Status ValidatorEngine::load_global_config() {
   if (key_proof_ttl_ != 0) {
     validator_options_.write().set_key_proof_ttl(key_proof_ttl_);
   }
-  for (auto seq : unsafe_catchains_) {
-    validator_options_.write().add_unsafe_resync_catchain(seq);
-  }
   for (auto rot : unsafe_catchain_rotations_) {
     validator_options_.write().add_unsafe_catchain_rotate(rot.first, rot.second.first, rot.second.second);
   }
@@ -1675,12 +1666,6 @@ td::Status ValidatorEngine::load_global_config() {
   }
   validator_options_.write().set_celldb_direct_io(celldb_direct_io_);
   validator_options_.write().set_celldb_preload_all(celldb_preload_all_);
-  if (catchain_max_block_delay_) {
-    validator_options_.write().set_catchain_max_block_delay(catchain_max_block_delay_.value());
-  }
-  if (catchain_max_block_delay_slow_) {
-    validator_options_.write().set_catchain_max_block_delay_slow(catchain_max_block_delay_slow_.value());
-  }
   validator_options_.write().set_permanent_celldb(permanent_celldb_);
   validator_options_.write().set_initial_sync_disabled(skip_key_sync_);
 
@@ -1702,14 +1687,13 @@ td::Status ValidatorEngine::load_global_config() {
     h.push_back(b);
   }
   validator_options_.write().set_hardforks(std::move(h));
-  validator_options_.write().set_catchain_broadcast_speed_multiplier(broadcast_speed_multiplier_catchain_);
   validator_options_.write().set_parallel_validation(parallel_validation_);
   validator_options_.write().set_db_event_fifo_path(db_event_fifo_path_);
 
   for (auto &id : config_.collator_node_whitelist) {
     validator_options_.write().set_collator_node_whitelisted_validator(id, true);
   }
-  validator_options_.write().set_collator_node_whitelist_enabled(config_.collator_node_whiltelist_enabled);
+  validator_options_.write().set_collator_node_whitelist_enabled(config_.collator_node_whitelist_enabled);
 
   return td::Status::OK();
 }
@@ -1722,11 +1706,6 @@ void ValidatorEngine::set_shard_check_function() {
         });
   } else {
     std::vector<ton::ShardIdFull> shards = {ton::ShardIdFull(ton::masterchainId)};
-    for (const auto &[_, collator_shards] : config_.collators) {
-      for (const auto &shard : collator_shards) {
-        shards.push_back(shard);
-      }
-    }
     for (const auto &s : config_.shards_to_monitor) {
       shards.push_back(s);
     }
@@ -2195,8 +2174,6 @@ void ValidatorEngine::start() {
   load_shard_block_verifier_config();
   load_noncritical_params_overrides();
   read_config_ = true;
-  td::actor::send_closure(exporter_.get(), &ton::PrometheusExporter::register_collector<ton::PrometheusExporter>,
-                          exporter_.get());
   start_adnl();
 }
 
@@ -2204,6 +2181,10 @@ void ValidatorEngine::start_adnl() {
   adnl_network_manager_ = ton::adnl::AdnlNetworkManager::create(config_.out_port);
   adnl_ = ton::adnl::Adnl::create(db_root_, keyring_.get());
   td::actor::send_closure(adnl_, &ton::adnl::Adnl::register_network_manager, adnl_network_manager_.get());
+  td::actor::send_closure(exporter_.get(), &ton::PrometheusExporter::add<ton::adnl::AdnlNetworkManager>,
+                          adnl_network_manager_.get(), &ton::adnl::AdnlNetworkManager::collect);
+  td::actor::send_closure(exporter_.get(), &ton::PrometheusExporter::add<ton::adnl::Adnl>, adnl_.get(),
+                          &ton::adnl::Adnl::collect);
   reload_adnl_addrs();
   td::actor::send_closure(adnl_, &ton::adnl::Adnl::add_static_nodes_from_config, std::move(adnl_static_nodes_));
   started_adnl();
@@ -2258,10 +2239,18 @@ void ValidatorEngine::started_adnl() {
 }
 
 void ValidatorEngine::add_dht(ton::PublicKeyHash id) {
-  auto D = ton::dht::Dht::create(ton::adnl::AdnlNodeIdShort{id}, db_root_, dht_config_, keyring_.get(), adnl_.get());
-  D.ensure();
+  if (dht_server_) {
+    dht_nodes_[id] =
+        ton::dht::Dht::create(ton::adnl::AdnlNodeIdShort{id}, db_root_, dht_config_, keyring_.get(), adnl_.get())
+            .ensure()
+            .move_as_ok();
+  } else {
+    dht_nodes_[id] =
+        ton::dht::Dht::create_client(ton::adnl::AdnlNodeIdShort{id}, db_root_, dht_config_, keyring_.get(), adnl_.get())
+            .ensure()
+            .move_as_ok();
+  }
 
-  dht_nodes_[id] = D.move_as_ok();
   if (default_dht_node_.is_zero()) {
     default_dht_node_ = id;
   }
@@ -2286,16 +2275,16 @@ void ValidatorEngine::started_dht() {
 }
 
 void ValidatorEngine::start_rldp() {
-  rldp_ = ton::rldp::Rldp::create(adnl_.get());
   rldp2_ = ton::rldp2::Rldp::create(adnl_.get());
   auto peer_table = td::actor::actor_dynamic_cast<ton::adnl::AdnlPeerTable>(adnl_.get());
   CHECK(!peer_table.empty());
   CHECK(!keyring_.empty());
   quic_ = td::actor::create_actor<ton::quic::QuicSender>("QuicSender", peer_table, keyring_.get());
   td::actor::send_closure(quic_.get(), &ton::quic::QuicSender::set_quic_options, quic_options_);
-  td::actor::send_closure(exporter_.get(), &ton::PrometheusExporter::register_collector<ton::quic::QuicSender>,
-                          quic_.get());
-  td::actor::send_closure(rldp_, &ton::rldp::Rldp::set_default_mtu, 2048);
+  td::actor::send_closure(exporter_.get(), &ton::PrometheusExporter::add<ton::quic::QuicSender>, quic_.get(),
+                          &ton::quic::QuicSender::collect);
+  td::actor::send_closure(exporter_.get(), &ton::PrometheusExporter::add<ton::rldp2::Rldp>, rldp2_.get(),
+                          &ton::rldp2::Rldp::collect);
   td::actor::send_closure(rldp2_, &ton::rldp2::Rldp::set_default_mtu, 2048);
   started_rldp();
 }
@@ -2312,6 +2301,8 @@ void ValidatorEngine::start_overlays() {
     };
     overlay_manager_ = ton::overlay::Overlays::create(db_root_, keyring_.get(), adnl_.get(),
                                                       dht_nodes_[default_dht_node_].get(), buffer_limits);
+    td::actor::send_closure(exporter_.get(), &ton::PrometheusExporter::add<ton::overlay::Overlays>,
+                            overlay_manager_.get(), &ton::overlay::Overlays::collect);
   }
   started_overlays();
 }
@@ -2328,11 +2319,10 @@ void ValidatorEngine::start_validator() {
 
   validator_manager_ = ton::validator::ValidatorManagerFactory::create(
       validator_options_, db_root_, keyring_.get(), adnl_.get(), rldp2_.get(), quic_.get(), overlay_manager_.get());
+  td::actor::send_closure(exporter_.get(), &ton::PrometheusExporter::add<ton::validator::ValidatorManagerInterface>,
+                          validator_manager_.get(), &ton::validator::ValidatorManagerInterface::collect);
 
   for (auto &v : config_.validators) {
-    td::actor::send_closure(validator_manager_, &ton::validator::ValidatorManagerInterface::add_permanent_key, v.first,
-                            [](td::Result<>) {});
-
     for (auto &t : v.second.temp_keys) {
       td::actor::send_closure(validator_manager_, &ton::validator::ValidatorManagerInterface::add_temp_key, t.first,
                               [](td::Result<>) {});
@@ -2386,17 +2376,15 @@ void ValidatorEngine::start_full_node() {
     full_node_options.config_ = config_.full_node_config;
     full_node_ = ton::validator::fullnode::FullNode::create(
         short_id, full_node_id_, validator_options_->zero_block_id().file_hash, full_node_options, keyring_.get(),
-        adnl_.get(), rldp_.get(), rldp2_.get(), quic_.get(),
+        adnl_.get(), rldp2_.get(), quic_.get(),
         default_dht_node_.is_zero() ? td::actor::ActorId<ton::dht::Dht>{} : dht_nodes_[default_dht_node_].get(),
         overlay_manager_.get(), validator_manager_.get(), full_node_client_.get(), db_root_, std::move(P));
     for (auto &v : config_.validators) {
       td::actor::send_closure(full_node_, &ton::validator::fullnode::FullNode::add_permanent_key, v.first,
                               [](td::Result<>) {});
     }
-    for (auto &[c, shards] : config_.collators) {
-      for (auto &_ : shards) {
-        td::actor::send_closure(full_node_, &ton::validator::fullnode::FullNode::add_collator_adnl_id, c);
-      }
+    for (auto &c : config_.collators) {
+      td::actor::send_closure(full_node_, &ton::validator::fullnode::FullNode::add_collator_adnl_id, c);
     }
     for (auto &x : config_.fast_sync_member_certificates) {
       td::actor::send_closure(full_node_, &ton::validator::fullnode::FullNode::import_fast_sync_member_certificate,
@@ -2405,6 +2393,10 @@ void ValidatorEngine::start_full_node() {
     if (!validator_telemetry_filename_.empty()) {
       td::actor::send_closure(full_node_, &ton::validator::fullnode::FullNode::set_validator_telemetry_filename,
                               validator_telemetry_filename_);
+    }
+    if (!plumtree_stats_filename_.empty()) {
+      td::actor::send_closure(full_node_, &ton::validator::fullnode::FullNode::set_plumtree_stats_filename,
+                              plumtree_stats_filename_);
     }
     load_custom_overlays_config();
     register_fast_sync_certificate_callback();
@@ -2441,10 +2433,8 @@ void ValidatorEngine::started_lite_server() {
 }
 
 void ValidatorEngine::start_collator() {
-  for (auto &[id, shards] : config_.collators) {
-    for (auto &shard : shards) {
-      td::actor::send_closure(validator_manager_, &ton::validator::ValidatorManagerInterface::add_collator, id, shard);
-    }
+  for (auto &id : config_.collators) {
+    td::actor::send_closure(validator_manager_, &ton::validator::ValidatorManagerInterface::add_collator, id);
   }
 
   started_collator();
@@ -2597,10 +2587,6 @@ void ValidatorEngine::try_add_validator_permanent_key(ton::PublicKeyHash key_has
   auto ig = mp.init_guard();
   ig.add_promise(std::move(promise));
 
-  if (!validator_manager_.empty()) {
-    td::actor::send_closure(validator_manager_, &ton::validator::ValidatorManagerInterface::add_permanent_key, key_hash,
-                            ig.get_promise());
-  }
   if (!full_node_.empty()) {
     td::actor::send_closure(full_node_, &ton::validator::fullnode::FullNode::add_permanent_key, key_hash,
                             ig.get_promise());
@@ -2789,10 +2775,6 @@ void ValidatorEngine::try_del_validator_permanent_key(ton::PublicKeyHash pub, td
     return;
   }
 
-  if (!validator_manager_.empty()) {
-    td::actor::send_closure(validator_manager_, &ton::validator::ValidatorManagerInterface::del_permanent_key, pub,
-                            [](td::Result<>) {});
-  }
   if (!full_node_.empty()) {
     td::actor::send_closure(full_node_, &ton::validator::fullnode::FullNode::del_permanent_key, pub,
                             [](td::Result<>) {});
@@ -4216,6 +4198,59 @@ void ValidatorEngine::run_control_query(ton::ton_api::engine_validator_setVerbos
   promise.set_value(ton::serialize_tl_object(ton::create_tl_object<ton::ton_api::engine_validator_success>(), true));
 }
 
+void ValidatorEngine::run_control_query(ton::ton_api::engine_validator_setLogCategoryVerbosity &query,
+                                        td::BufferSlice data, ton::PublicKeyHash src, td::uint32 perm,
+                                        td::Promise<td::BufferSlice> promise) {
+  if (!(perm & ValidatorEnginePermissions::vep_default)) {
+    promise.set_value(create_control_query_error(td::Status::Error(ton::ErrorCode::error, "not authorized")));
+    return;
+  }
+
+  if (query.verbosity_ < -1 || query.verbosity_ > 10) {
+    promise.set_value(create_control_query_error(
+        td::Status::Error(ton::ErrorCode::error, "verbosity should be -1 or in range [0..10]")));
+    return;
+  }
+
+  auto level = query.verbosity_ < 0 ? -1 : VERBOSITY_NAME(FATAL) + query.verbosity_;
+  if (!td::set_log_category_level(query.name_, level)) {
+    promise.set_value(create_control_query_error(
+        td::Status::Error(ton::ErrorCode::error, PSTRING() << "unknown log category: " << query.name_)));
+    return;
+  }
+
+  promise.set_value(ton::serialize_tl_object(ton::create_tl_object<ton::ton_api::engine_validator_success>(), true));
+}
+
+void ValidatorEngine::run_control_query(ton::ton_api::engine_validator_getLogCategories &query, td::BufferSlice data,
+                                        ton::PublicKeyHash src, td::uint32 perm, td::Promise<td::BufferSlice> promise) {
+  if (!(perm & ValidatorEnginePermissions::vep_default)) {
+    promise.set_value(create_control_query_error(td::Status::Error(ton::ErrorCode::error, "not authorized")));
+    return;
+  }
+
+  std::vector<const td::LogCategory *> categories;
+  for (auto *category = td::first_log_category(); category != nullptr; category = category->next()) {
+    categories.push_back(category);
+  }
+  std::sort(categories.begin(), categories.end(),
+            [](const auto *lhs, const auto *rhs) { return lhs->name() < rhs->name(); });
+
+  std::string text;
+  for (auto *category : categories) {
+    auto override_level = category->override_level();
+    text += PSTRING() << category->name() << "=" << category->get_level() << " default=" << category->default_level()
+                      << " override=";
+    if (override_level < 0) {
+      text += "default";
+    } else {
+      text += PSTRING() << override_level;
+    }
+    text += "\n";
+  }
+  promise.set_value(ton::create_serialize_tl_object<ton::ton_api::engine_validator_textStats>(std::move(text)));
+}
+
 void ValidatorEngine::run_control_query(ton::ton_api::engine_validator_getStats &query, td::BufferSlice data,
                                         ton::PublicKeyHash src, td::uint32 perm, td::Promise<td::BufferSlice> promise) {
   if (!(perm & ValidatorEnginePermissions::vep_default)) {
@@ -4249,6 +4284,11 @@ void ValidatorEngine::run_control_query(ton::ton_api::engine_validator_createEle
                                         ton::PublicKeyHash src, td::uint32 perm, td::Promise<td::BufferSlice> promise) {
   if (!(perm & ValidatorEnginePermissions::vep_default)) {
     promise.set_value(create_control_query_error(td::Status::Error(ton::ErrorCode::error, "not authorized")));
+    return;
+  }
+  if (!enable_deprecated_control_queries_) {
+    promise.set_value(create_control_query_error(td::Status::Error(
+        ton::ErrorCode::error, "deprecated control query is disabled (use --enable-deprecated-control-queries)")));
     return;
   }
   if (!started_) {
@@ -4312,6 +4352,11 @@ void ValidatorEngine::run_control_query(ton::ton_api::engine_validator_createPro
     promise.set_value(create_control_query_error(td::Status::Error(ton::ErrorCode::error, "not authorized")));
     return;
   }
+  if (!enable_deprecated_control_queries_) {
+    promise.set_value(create_control_query_error(td::Status::Error(
+        ton::ErrorCode::error, "deprecated control query is disabled (use --enable-deprecated-control-queries)")));
+    return;
+  }
   if (keyring_.empty()) {
     promise.set_value(create_control_query_error(td::Status::Error(ton::ErrorCode::notready, "keyring not started")));
     return;
@@ -4336,6 +4381,11 @@ void ValidatorEngine::run_control_query(ton::ton_api::engine_validator_createCom
                                         ton::PublicKeyHash src, td::uint32 perm, td::Promise<td::BufferSlice> promise) {
   if (!(perm & ValidatorEnginePermissions::vep_modify)) {
     promise.set_value(create_control_query_error(td::Status::Error(ton::ErrorCode::error, "not authorized")));
+    return;
+  }
+  if (!enable_deprecated_control_queries_) {
+    promise.set_value(create_control_query_error(td::Status::Error(
+        ton::ErrorCode::error, "deprecated control query is disabled (use --enable-deprecated-control-queries)")));
     return;
   }
   if (keyring_.empty()) {
@@ -4876,11 +4926,11 @@ void ValidatorEngine::run_control_query(ton::ton_api::engine_validator_collatorN
     promise.set_value(create_control_query_error(td::Status::Error(ton::ErrorCode::notready, "not started")));
     return;
   }
-  if (config_.collator_node_whiltelist_enabled == query.enabled_) {
+  if (config_.collator_node_whitelist_enabled == query.enabled_) {
     promise.set_value(ton::create_serialize_tl_object<ton::ton_api::engine_validator_success>());
     return;
   }
-  config_.collator_node_whiltelist_enabled = query.enabled_;
+  config_.collator_node_whitelist_enabled = query.enabled_;
   validator_options_.write().set_collator_node_whitelist_enabled(query.enabled_);
   td::actor::send_closure(validator_manager_, &ton::validator::ValidatorManagerInterface::update_options,
                           validator_options_);
@@ -4907,7 +4957,7 @@ void ValidatorEngine::run_control_query(ton::ton_api::engine_validator_showColla
   }
   ton::tl_object_ptr<ton::ton_api::engine_validator_collatorNodeWhitelist> result = {};
   result = ton::create_tl_object<ton::ton_api::engine_validator_collatorNodeWhitelist>();
-  result->enabled_ = config_.collator_node_whiltelist_enabled;
+  result->enabled_ = config_.collator_node_whitelist_enabled;
   for (const auto &id : config_.collator_node_whitelist) {
     result->adnl_ids_.push_back(id.bits256_value());
   }
@@ -5096,29 +5146,6 @@ void ValidatorEngine::run_control_query(ton::ton_api::engine_validator_showColla
   }
 }
 
-void ValidatorEngine::run_control_query(ton::ton_api::engine_validator_getCollationManagerStats &query,
-                                        td::BufferSlice data, ton::PublicKeyHash src, td::uint32 perm,
-                                        td::Promise<td::BufferSlice> promise) {
-  if (!(perm & ValidatorEnginePermissions::vep_default)) {
-    promise.set_value(create_control_query_error(td::Status::Error(ton::ErrorCode::error, "not authorized")));
-    return;
-  }
-  if (!started_) {
-    promise.set_value(create_control_query_error(td::Status::Error(ton::ErrorCode::notready, "not started")));
-    return;
-  }
-  td::actor::send_closure(
-      validator_manager_, &ton::validator::ValidatorManagerInterface::get_collation_manager_stats,
-      [promise = std::move(promise)](
-          td::Result<ton::tl_object_ptr<ton::ton_api::engine_validator_collationManagerStats>> R) mutable {
-        if (R.is_ok()) {
-          promise.set_value(ton::serialize_tl_object(R.move_as_ok(), true));
-        } else {
-          promise.set_value(create_control_query_error(R.move_as_error()));
-        }
-      });
-}
-
 void ValidatorEngine::run_control_query(ton::ton_api::engine_validator_addCollator &query, td::BufferSlice data,
                                         ton::PublicKeyHash src, td::uint32 perm, td::Promise<td::BufferSlice> promise) {
   if (!(perm & ValidatorEnginePermissions::vep_modify)) {
@@ -5131,8 +5158,7 @@ void ValidatorEngine::run_control_query(ton::ton_api::engine_validator_addCollat
   }
 
   auto id = ton::adnl::AdnlNodeIdShort{query.adnl_id_};
-  auto shard = ton::create_shard_id(query.shard_);
-  auto R = config_.config_add_collator(id, shard);
+  auto R = config_.config_add_collator(id);
   if (R.is_error()) {
     promise.set_value(create_control_query_error(R.move_as_error()));
     return;
@@ -5141,11 +5167,10 @@ void ValidatorEngine::run_control_query(ton::ton_api::engine_validator_addCollat
     promise.set_value(ton::serialize_tl_object(ton::create_tl_object<ton::ton_api::engine_validator_success>(), true));
     return;
   }
-  set_shard_check_function();
   if (!validator_manager_.empty()) {
     td::actor::send_closure(validator_manager_, &ton::validator::ValidatorManagerInterface::update_options,
                             validator_options_);
-    td::actor::send_closure(validator_manager_, &ton::validator::ValidatorManagerInterface::add_collator, id, shard);
+    td::actor::send_closure(validator_manager_, &ton::validator::ValidatorManagerInterface::add_collator, id);
   }
   if (!full_node_.empty()) {
     td::actor::send_closure(full_node_, &ton::validator::fullnode::FullNode::add_collator_adnl_id, id);
@@ -5172,8 +5197,7 @@ void ValidatorEngine::run_control_query(ton::ton_api::engine_validator_delCollat
   }
 
   auto id = ton::adnl::AdnlNodeIdShort{query.adnl_id_};
-  auto shard = ton::create_shard_id(query.shard_);
-  auto R = config_.config_del_collator(id, shard);
+  auto R = config_.config_del_collator(id);
   if (R.is_error()) {
     promise.set_value(create_control_query_error(R.move_as_error()));
     return;
@@ -5182,15 +5206,10 @@ void ValidatorEngine::run_control_query(ton::ton_api::engine_validator_delCollat
     promise.set_value(create_control_query_error(td::Status::Error("No such collator")));
     return;
   }
-  if (!R.move_as_ok()) {
-    promise.set_value(ton::serialize_tl_object(ton::create_tl_object<ton::ton_api::engine_validator_success>(), true));
-    return;
-  }
-  set_shard_check_function();
   if (!validator_manager_.empty()) {
     td::actor::send_closure(validator_manager_, &ton::validator::ValidatorManagerInterface::update_options,
                             validator_options_);
-    td::actor::send_closure(validator_manager_, &ton::validator::ValidatorManagerInterface::del_collator, id, shard);
+    td::actor::send_closure(validator_manager_, &ton::validator::ValidatorManagerInterface::del_collator, id);
   }
   if (!full_node_.empty()) {
     td::actor::send_closure(full_node_, &ton::validator::fullnode::FullNode::del_collator_adnl_id, id);
@@ -5634,6 +5653,8 @@ void dump_stats() {
   LOG(WARNING) << td::NamedThreadSafeCounter::get_default();
 }
 
+using namespace std::literals::string_literals;
+
 int main(int argc, char *argv[]) {
   SET_VERBOSITY_LEVEL(verbosity_INFO);
 
@@ -5655,6 +5676,30 @@ int main(int argc, char *argv[]) {
     int v = VERBOSITY_NAME(FATAL) + (td::to_integer<int>(arg));
     SET_VERBOSITY_LEVEL(v);
   });
+  p.add_checked_option(
+      '\0', "vcategory", "per-category verbosity, e.g. adnl=5,overlay=2 ('--vcategory list' prints categories)",
+      [&](td::Slice arg) -> td::Status {
+        if (arg == "list") {
+          for (auto *c = td::first_log_category(); c != nullptr; c = c->next()) {
+            std::cout << c->name().str() << "=" << c->get_level() << "\n";
+          }
+          std::exit(0);
+        }
+        for (auto token : td::full_split(arg, ',')) {
+          auto kv = td::full_split(token, '=');
+          if (kv.size() != 2) {
+            return td::Status::Error(PSTRING() << "bad --vcategory token (want name=level): " << token);
+          }
+          TRY_RESULT(level, td::to_integer_safe<int>(kv[1]));
+          if (level < 0 || level > 10) {
+            return td::Status::Error(PSTRING() << "--vcategory level should be in range [0..10]: " << token);
+          }
+          if (!td::set_log_category_level(kv[0], VERBOSITY_NAME(FATAL) + level)) {
+            return td::Status::Error(PSTRING() << "unknown log category: " << kv[0]);
+          }
+        }
+        return td::Status::OK();
+      });
   p.add_option('V', "version", "shows validator-engine build information", [&]() {
     std::cout << "validator-engine build information: [ Commit: " << GitMetadata::CommitSHA1()
               << ", Date: " << GitMetadata::CommitDate() << "]\n";
@@ -5694,15 +5739,32 @@ int main(int argc, char *argv[]) {
 #endif
     td::set_signal_handler(td::SignalType::HangUp, force_rotate_logs).ensure();
   });
+  enum class LogType { None, Synchronous, Asynchronous };
+  LogType log_type = LogType::None;
+  std::string log_file;
   std::string session_logs_file;
-  p.add_option('l', "logname", "log to file", [&](td::Slice fname) {
+  auto set_log_file = [&](td::Slice fname, LogType type) {
     if (session_logs_file.empty()) {
       session_logs_file = fname.str() + ".session-stats";
     }
-    logger_ = td::TsFileLog::create(fname.str()).move_as_ok();
-    td::log_interface = logger_.get();
-    td::set_log_fatal_error_callback([](td::CSlice s) { std::cerr << "FATAL_ERROR: " << s.c_str() << std::endl; });
-  });
+    log_type = type;
+    log_file = fname.str();
+  };
+  p.add_option('l', "logname", "log to file", [&](td::Slice fname) { set_log_file(fname, LogType::Synchronous); });
+  p.add_option('\0', "async-logname", "log to file asynchronously",
+               [&](td::Slice fname) { set_log_file(fname, LogType::Asynchronous); });
+  td::int64 async_log_max_file_size = td::AsyncFileLog::DEFAULT_ROTATE_THRESHOLD;
+  p.add_checked_option(
+      '\0', "async-log-max-file-size",
+      PSTRING() << "maximum async log file size in bytes before rotation (default=" << async_log_max_file_size << ")",
+      [&](td::Slice arg) {
+        TRY_RESULT(value, td::to_integer_safe<td::int64>(arg));
+        if (value <= 0) {
+          return td::Status::Error("async-log-max-file-size should be positive");
+        }
+        async_log_max_file_size = value;
+        return td::Status::OK();
+      });
   p.add_checked_option('s', "state-ttl", "state will be gc'd after this time (in seconds) default=86400",
                        [&](td::Slice fname) {
                          auto v = td::to_double(fname);
@@ -5762,12 +5824,6 @@ int main(int argc, char *argv[]) {
   p.add_option('\0', "session-logs", "file for validator session stats (default: {logname}.session-stats)",
                [&](td::Slice fname) { session_logs_file = fname.str(); });
   acts.push_back([&]() { td::actor::send_closure(x, &ValidatorEngine::set_session_logs_file, session_logs_file); });
-  p.add_checked_option(
-      'U', "unsafe-catchain-restore", "use SLOW and DANGEROUS catchain recover method", [&](td::Slice id) {
-        TRY_RESULT(seq, td::to_integer_safe<ton::CatchainSeqno>(id));
-        acts.push_back([&x, seq]() { td::actor::send_closure(x, &ValidatorEngine::add_unsafe_catchain, seq); });
-        return td::Status::OK();
-      });
   p.add_checked_option('F', "unsafe-catchain-rotate", "use forceful and DANGEROUS catchain rotation",
                        [&](td::Slice params) {
                          auto pos1 = params.find(':');
@@ -5859,6 +5915,11 @@ int main(int argc, char *argv[]) {
   p.add_option('\0', "nonfinal-ls", "enable special LS queries to non-finalized blocks", [&]() {
     acts.push_back([&x]() { td::actor::send_closure(x, &ValidatorEngine::set_nonfinal_ls_queries_enabled); });
   });
+  p.add_option(
+      '\0', "enable-deprecated-control-queries",
+      "enable deprecated control queries (createElectionBid, createProposalVote, createComplaintVote)", [&]() {
+        acts.push_back([&x]() { td::actor::send_closure(x, &ValidatorEngine::set_enable_deprecated_control_queries); });
+      });
   p.add_checked_option(
       '\0', "celldb-cache-size", "block cache size for RocksDb in CellDb, in bytes (default: 1G)",
       [&](td::Slice s) -> td::Status {
@@ -5894,28 +5955,6 @@ int main(int argc, char *argv[]) {
   p.add_option('\0', "unsynced-liteserver", "allow liteserver queries before node is fully synced", [&]() {
     acts.push_back([&x]() { td::actor::send_closure(x, &ValidatorEngine::set_unsynced_liteserver, true); });
   });
-  p.add_checked_option(
-      '\0', "catchain-max-block-delay", "delay before creating a new catchain block, in seconds (default: 0.4)",
-      [&](td::Slice s) -> td::Status {
-        auto v = td::to_double(s);
-        if (v < 0) {
-          return td::Status::Error("catchain-max-block-delay should be non-negative");
-        }
-        acts.push_back([&x, v]() { td::actor::send_closure(x, &ValidatorEngine::set_catchain_max_block_delay, v); });
-        return td::Status::OK();
-      });
-  p.add_checked_option('\0', "catchain-max-block-delay-slow",
-                       "max extended catchain block delay (for too long rounds), (default: 1.0)",
-                       [&](td::Slice s) -> td::Status {
-                         auto v = td::to_double(s);
-                         if (v < 0) {
-                           return td::Status::Error("catchain-max-block-delay-slow should be non-negative");
-                         }
-                         acts.push_back([&x, v]() {
-                           td::actor::send_closure(x, &ValidatorEngine::set_catchain_max_block_delay_slow, v);
-                         });
-                         return td::Status::OK();
-                       });
   p.add_option('\0', "fast-state-serializer", "deprecated option (enabled by default)", [&]() {});
   p.add_option('\0', "collect-validator-telemetry",
                "store validator telemetry from fast sync overlay to a given file (json format)", [&](td::Slice s) {
@@ -5923,22 +5962,18 @@ int main(int argc, char *argv[]) {
                    td::actor::send_closure(x, &ValidatorEngine::set_validator_telemetry_filename, s);
                  });
                });
+  p.add_option('\0', "collect-plumtree-stats",
+               "store Plumtree topology stats collected in the fast sync overlay to a given file (json format); only "
+               "effective on validators",
+               [&](td::Slice s) {
+                 acts.push_back([&x, s = s.str()]() {
+                   td::actor::send_closure(x, &ValidatorEngine::set_plumtree_stats_filename, s);
+                 });
+               });
   p.add_option(
       '\0', "disable-state-serializer",
       "disable persistent state serializer (similar to set-state-serializer-enabled 0 in validator console)", [&]() {
         acts.push_back([&x]() { td::actor::send_closure(x, &ValidatorEngine::set_state_serializer_disabled_flag); });
-      });
-  p.add_checked_option(
-      '\0', "broadcast-speed-catchain",
-      "multiplier for broadcast speed in catchain overlays (experimental, default is 3.33, which is ~1 MB/s)",
-      [&](td::Slice s) -> td::Status {
-        auto v = td::to_double(s);
-        if (v <= 0.0) {
-          return td::Status::Error("broadcast-speed-catchain should be positive");
-        }
-        acts.push_back(
-            [&x, v]() { td::actor::send_closure(x, &ValidatorEngine::set_broadcast_speed_multiplier_catchain, v); });
-        return td::Status::OK();
       });
   p.add_checked_option(
       '\0', "broadcast-speed-public",
@@ -5976,6 +6011,7 @@ int main(int argc, char *argv[]) {
             [&x, v]() { td::actor::send_closure(x, &ValidatorEngine::set_broadcast_speed_multiplier_fast_sync, v); });
         return td::Status::OK();
       });
+  p.add_option('\0', "broadcast-speed-catchain", "deprecated", [&](td::Slice) {});
   p.add_option(
       '\0', "permanent-celldb",
       "disable garbage collection in CellDb. This improves performance on archival nodes (once enabled, this option "
@@ -5995,37 +6031,89 @@ int main(int argc, char *argv[]) {
         acts.push_back([&x, v]() { td::actor::send_closure(x, &ValidatorEngine::set_initial_sync_delay, v); });
         return td::Status::OK();
       });
-  p.add_checked_option(
-      0, "fullnode-ratelimit-window-size", "ratelimit tracking window size (in seconds)",
-      [&](td::Slice s) -> td::Status {
-        auto v = td::to_double(s);
-        if (v < 0) {
-          return td::Status::Error("ratelimit-window-size should be non-negative");
-        }
-        acts.push_back([&x, v]() { td::actor::send_closure(x, &ValidatorEngine::set_ratelimit_window_size, v); });
-        return td::Status::OK();
-      });
-  p.add_checked_option(
-      0, "fullnode-ratelimit-global", "ratelimit for all kind of requests (in request-cost units per window)",
-      [&](td::Slice s) -> td::Status {
-        TRY_RESULT(v, td::to_integer_safe<size_t>(s));
-        acts.push_back([&x, v]() { td::actor::send_closure(x, &ValidatorEngine::set_ratelimit_global, v); });
-        return td::Status::OK();
-      });
-  p.add_checked_option(
-      0, "fullnode-ratelimit-heavy", "ratelimit for heavy requests (in 2 MiB request-cost units per window)",
-      [&](td::Slice s) -> td::Status {
-        TRY_RESULT(v, td::to_integer_safe<size_t>(s));
-        acts.push_back([&x, v]() { td::actor::send_closure(x, &ValidatorEngine::set_ratelimit_heavy, v); });
-        return td::Status::OK();
-      });
-  p.add_checked_option(
-      0, "fullnode-ratelimit-medium", "ratelimit for medium requests (in counts per window)",
-      [&](td::Slice s) -> td::Status {
-        TRY_RESULT(v, td::to_integer_safe<size_t>(s));
-        acts.push_back([&x, v]() { td::actor::send_closure(x, &ValidatorEngine::set_ratelimit_medium, v); });
-        return td::Status::OK();
-      });
+  for (size_t iter = 0; iter < 3; ++iter) {
+    static const char *suffixes[3] = {"", "-fast-sync", "-custom"};
+    const char *suffix = suffixes[iter];
+    static const char *names[3] = {"public", "fast sync", "custom"};
+    const char *name = names[iter];
+    auto limiter = [=](ton::validator::fullnode::FullNodeOptions &opts)
+        -> ton::validator::fullnode::FullNodeOptions::RateLimiterParams & {
+      switch (iter) {
+        case 0:
+          return opts.rate_limit_public_;
+        case 1:
+          return opts.rate_limit_fast_sync_;
+        case 2:
+          return opts.rate_limit_custom_;
+        default:
+          UNREACHABLE();
+      }
+    };
+    p.add_checked_option(0, "fullnode-ratelimit-window-size"s + suffix,
+                         PSTRING() << "ratelimit tracking window size in " << name << " overlays (in seconds)",
+                         [&, limiter](td::Slice s) -> td::Status {
+                           auto v = td::to_double(s);
+                           if (v < 0) {
+                             return td::Status::Error("ratelimit window size should be non-negative");
+                           }
+                           acts.push_back([=, &x]() {
+                             td::actor::send_closure(x, &ValidatorEngine::with_full_node_options,
+                                                     [=](ton::validator::fullnode::FullNodeOptions &opts) {
+                                                       limiter(opts).window_size_ = v;
+                                                     });
+                           });
+                           return td::Status::OK();
+                         });
+    p.add_checked_option(0, "fullnode-ratelimit-global"s + suffix,
+                         PSTRING() << "ratelimit for heavy and medium of requests in " << name
+                                   << " overlays (in request-cost units per window)",
+                         [&, limiter](td::Slice s) -> td::Status {
+                           TRY_RESULT(v, td::to_integer_safe<size_t>(s));
+                           acts.push_back([=, &x]() {
+                             td::actor::send_closure(x, &ValidatorEngine::with_full_node_options,
+                                                     [=](ton::validator::fullnode::FullNodeOptions &opts) {
+                                                       limiter(opts).limit_global_ = v;
+                                                     });
+                           });
+                           return td::Status::OK();
+                         });
+    p.add_checked_option(
+        0, "fullnode-ratelimit-heavy"s + suffix,
+        PSTRING() << "ratelimit for heavy requests in " << name << " overlays (in 2 MiB request-cost units per window)",
+        [&, limiter](td::Slice s) -> td::Status {
+          TRY_RESULT(v, td::to_integer_safe<size_t>(s));
+          acts.push_back([=, &x]() {
+            td::actor::send_closure(
+                x, &ValidatorEngine::with_full_node_options,
+                [=](ton::validator::fullnode::FullNodeOptions &opts) { limiter(opts).limit_heavy_ = v; });
+          });
+          return td::Status::OK();
+        });
+    p.add_checked_option(0, "fullnode-ratelimit-medium"s + suffix,
+                         PSTRING() << "ratelimit for medium requests in " << name << " overlays (in counts per window)",
+                         [&, limiter](td::Slice s) -> td::Status {
+                           TRY_RESULT(v, td::to_integer_safe<size_t>(s));
+                           acts.push_back([=, &x]() {
+                             td::actor::send_closure(x, &ValidatorEngine::with_full_node_options,
+                                                     [=](ton::validator::fullnode::FullNodeOptions &opts) {
+                                                       limiter(opts).limit_medium_ = v;
+                                                     });
+                           });
+                           return td::Status::OK();
+                         });
+    p.add_checked_option(0, "fullnode-ratelimit-small"s + suffix,
+                         PSTRING() << "ratelimit for small requests in " << name << " overlays (in counts per window)",
+                         [&, limiter](td::Slice s) -> td::Status {
+                           TRY_RESULT(v, td::to_integer_safe<size_t>(s));
+                           acts.push_back([=, &x]() {
+                             td::actor::send_closure(x, &ValidatorEngine::with_full_node_options,
+                                                     [=](ton::validator::fullnode::FullNodeOptions &opts) {
+                                                       limiter(opts).limit_small_ = v;
+                                                     });
+                           });
+                           return td::Status::OK();
+                         });
+  }
   p.add_checked_option(
       '\0', "auto-sign", "ADNL id (hex) to receive automatically issued shard overlay certificates",
       [&](td::Slice s) -> td::Status {
@@ -6105,10 +6193,27 @@ int main(int argc, char *argv[]) {
         return td::Status::OK();
       });
 #endif
+  p.add_option('\0', "dht-server", "run DHT server (default: DHT in client mode)",
+               [&]() { acts.push_back([&] { td::actor::send_closure(x, &ValidatorEngine::set_dht_server, true); }); });
   auto S = p.run(argc, argv);
   if (S.is_error()) {
     LOG(ERROR) << "failed to parse options: " << S.move_as_error();
     std::_Exit(2);
+  }
+
+  switch (log_type) {
+    case LogType::None:
+      break;
+    case LogType::Synchronous:
+      logger_ = td::TsFileLog::create(log_file).move_as_ok();
+      break;
+    case LogType::Asynchronous:
+      logger_ = td::AsyncFileLog::create(log_file, async_log_max_file_size).move_as_ok();
+      break;
+  }
+  if (logger_) {
+    td::log_interface = logger_.get();
+    td::set_log_fatal_error_callback([](td::CSlice s) { std::cerr << "FATAL_ERROR: " << s.c_str() << std::endl; });
   }
 
   td::set_runtime_signal_handler(1, need_stats).ensure();

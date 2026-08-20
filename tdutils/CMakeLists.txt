@@ -15,9 +15,13 @@ if (NOT DEFINED CMAKE_INSTALL_LIBDIR)
   set(CMAKE_INSTALL_LIBDIR "lib")
 endif()
 
-find_package(PkgConfig REQUIRED)
+find_package(PkgConfig QUIET)
 if (NOT ZLIB_FOUND)
-  pkg_check_modules(ZLIB zlib)
+  if (PkgConfig_FOUND)
+    pkg_check_modules(ZLIB zlib)
+  else()
+    find_package(ZLIB QUIET)
+  endif()
 endif()
 if (ZLIB_FOUND)
   set(TD_HAVE_ZLIB 1)
@@ -98,6 +102,7 @@ set(TDUTILS_SOURCE
   td/utils/BigNum.cpp
   td/utils/buffer.cpp
   td/utils/BufferedUdp.cpp
+  td/utils/AsyncFileLog.cpp
   td/utils/check.cpp
   td/utils/crypto.cpp
   td/utils/FileLog.cpp
@@ -178,6 +183,7 @@ set(TDUTILS_SOURCE
   td/utils/port/detail/WineventPoll.h
 
   td/utils/AesCtrByteFlow.h
+  td/utils/AsyncFileLog.h
   td/utils/as.h
   td/utils/base64.h
   td/utils/benchmark.h
@@ -258,6 +264,7 @@ set(TDUTILS_SOURCE
   td/utils/ThreadLocalStorage.h
   td/utils/ThreadSafeCounter.h
   td/utils/Time.h
+  td/utils/TimestampFormat.h
   td/utils/date.h
   td/utils/TimedStat.h
   td/utils/Timer.h
@@ -287,7 +294,11 @@ if (TDUTILS_MIME_TYPE)
 endif()
 
 if (NOT LZ4_FOUND)
-  pkg_check_modules(LZ4 REQUIRED liblz4)
+  if (PkgConfig_FOUND)
+    pkg_check_modules(LZ4 REQUIRED liblz4)
+  else()
+    find_package(lz4 REQUIRED)
+  endif()
 endif()
 
 if (LZ4_FOUND)
@@ -321,6 +332,7 @@ set(TDUTILS_TEST_SOURCE
   ${CMAKE_CURRENT_SOURCE_DIR}/test/pq.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/test/SharedObjectPool.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/test/SharedSlice.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/test/SpscRing.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/test/StealingQueue.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/test/variant.cpp
   PARENT_SCOPE

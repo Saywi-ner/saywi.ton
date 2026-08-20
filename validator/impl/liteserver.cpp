@@ -1522,7 +1522,7 @@ void LiteQuery::finish_runSmcMethod(td::BufferSlice shard_proof, td::BufferSlice
   if (config->get_libraries_root().not_null()) {
     libraries.push_back(config->get_libraries_root());
   }
-  if (acc_libs.not_null()) {
+  if (acc_libs.not_null() && config->get_global_version() < 15) {
     libraries.push_back(acc_libs);
   }
   vm::GasLimits gas{gas_limit, gas_limit};
@@ -1867,15 +1867,17 @@ void LiteQuery::perform_getConfigParams(BlockIdExt blkid, int mode, std::vector<
     request_mc_block_data_state(blkid);
   } else {
     // get configuration from previous key block
-    load_prevKeyBlock(blkid, [this, mode, param_list = std::move(param_list)](
+    load_prevKeyBlock(blkid, [this, Self = actor_id(this), mode, param_list = std::move(param_list)](
                                  td::Result<std::pair<BlockIdExt, Ref<BlockQ>>> res) mutable {
-      if (res.is_error()) {
-        this->abort_query(res.move_as_error());
-      } else {
-        this->base_blk_id_ = res.ok().first;
-        this->mc_block_ = res.move_as_ok().second;
-        this->continue_getConfigParams(mode, std::move(param_list));
-      }
+      td::actor::send_lambda(Self, [this, res = std::move(res), mode, param_list = std::move(param_list)]() mutable {
+        if (res.is_error()) {
+          abort_query(res.move_as_error());
+        } else {
+          base_blk_id_ = res.ok().first;
+          mc_block_ = res.move_as_ok().second;
+          continue_getConfigParams(mode, std::move(param_list));
+        }
+      });
     });
   }
 }
@@ -2980,7 +2982,7 @@ bool LiteQuery::construct_proof_link_forward_cont(ton::BlockIdExt cur, ton::Bloc
     }
     // compute validator set
     ShardIdFull shard{masterchainId};
-    auto nodes = config->compute_validator_set(shard, info.gen_utime, info.gen_catchain_seqno);
+    auto nodes = config->compute_validator_set(shard, info.gen_catchain_seqno);
     if (nodes.empty()) {
       return fatal_error(PSTRING() << "cannot compute validator set for block " << next << " with utime "
                                    << info.gen_utime << " and cc_seqno " << info.gen_catchain_seqno

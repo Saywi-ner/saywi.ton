@@ -79,17 +79,6 @@ class RootCell : public Cell {
   }
 };
 
-class DataCellCacheNoop {
- public:
-  Ref<DataCell> store(int idx, Ref<DataCell> cell) {
-    return cell;
-  }
-  Ref<DataCell> load(int idx) {
-    return {};
-  }
-  void clear() {
-  }
-};
 class DataCellCacheMutex {
  public:
   Ref<DataCell> store(int idx, Ref<DataCell> cell) {
@@ -104,37 +93,11 @@ class DataCellCacheMutex {
     }
     return {};
   }
-  void clear() {
-    std::lock_guard lock(mutex_);
-    cells_.clear();
-  }
 
  private:
   std::mutex mutex_;
   // NB: in case of high contention, one should use multiple buckets with per bucket mutexes
   td::HashMap<int, Ref<DataCell>> cells_;
-};
-
-class DataCellCacheTdlib {
- public:
-  Ref<DataCell> store(int idx, Ref<DataCell> cell) {
-    return Ref<DataCell>(cells_.insert(as_key(idx), cell.get()));
-  }
-  Ref<DataCell> load(int idx) {
-    return Ref<DataCell>(cells_.find(as_key(idx), nullptr));
-  }
-
-  void clear() {
-    cells_.for_each([](auto key, auto value) { Ref<DataCell>{value}; });
-  }
-
- private:
-  td::ConcurrentHashMap<td::uint32, const DataCell*> cells_;
-  td::uint32 as_key(int idx) {
-    td::uint32 key = static_cast<td::uint32>(idx + 1);
-    key *= 1000000007;
-    return key;
-  }
 };
 
 struct StaticBocExtCellExtra {
@@ -223,15 +186,15 @@ class StaticBagOfCellsDbLazyImpl : public StaticBagOfCellsDb {
     if (idx >= root_count) {
       return td::Status::Error(PSLICE() << "invalid root_cell index: " << idx);
     }
-    TRY_RESULT(cell_idx, load_root_idx(td::narrow_cast<int>(idx)));
+    TRY_RESULT(cell_idx, load_root_idx(idx));
     // Load DataCell in order to ensure lower hashes correctness
-    // They will be valid for all non-root cell automaically
-    TRY_RESULT(data_cell, check_result(load_data_cell(td::narrow_cast<int>(cell_idx))));
+    // They will be valid for all non-root cell automatically
+    TRY_RESULT(cell_idx_int, td::narrow_cast_safe<int>(cell_idx));
+    TRY_RESULT(data_cell, check_result(load_data_cell(cell_idx_int)));
     return create_root_cell(std::move(data_cell));
   };
 
   ~StaticBagOfCellsDbLazyImpl() override {
-    //LOG(ERROR) << deserialize_cell_cnt_ << " " << deserialize_cell_hash_cnt_;
     get_thread_safe_counter().add(-1);
   }
 
@@ -248,10 +211,6 @@ class StaticBagOfCellsDbLazyImpl : public StaticBagOfCellsDb {
   std::atomic<int> index_i_{0};
   size_t index_offset_{0};
   DataCellCacheMutex cells_;
-  //DataCellCacheNoop cells_;
-  //DataCellCacheTdlib cells_;
-  int next_idx_{0};
-  Ref<Cell> empty_cell_;
 
   //stats
   td::ThreadSafeCounter deserialize_cell_cnt_;
@@ -310,24 +269,24 @@ class StaticBagOfCellsDbLazyImpl : public StaticBagOfCellsDb {
       return td::Status::Error(PSTRING() << "bag-of-cell error: invalid offset_byte_size " << info_.offset_byte_size);
     }
     char arr[8];
-    td::RwMutex::ReadLock guard;
+    std::unique_lock<std::mutex> guard;
     if (info_.has_index) {
       TRY_RESULT(new_offset_view, data_.view(td::MutableSlice(arr, info_.offset_byte_size),
                                              info_.index_offset + (td::int64)idx * info_.offset_byte_size));
       offset_view = new_offset_view;
     } else {
-      std::lock_guard guard(index_mutex_);
+      guard = std::unique_lock(index_mutex_);
       offset_view = td::Slice(index_data_).substr((td::int64)idx * info_.offset_byte_size, info_.offset_byte_size);
     }
 
     if (offset_view.size() != (size_t)info_.offset_byte_size) {
       return td::Status::Error(PSTRING() << "bag-of-cell error: invalid offset view size" << offset_view.size());
     }
-    return td::narrow_cast<std::size_t>(info_.read_offset(offset_view.ubegin()));
+    return td::narrow_cast_safe<std::size_t>(info_.read_offset(offset_view.ubegin()));
   }
 
-  td::Result<td::int64> load_root_idx(int root_i) {
-    if (root_i < 0 || root_i >= info_.root_count) {
+  td::Result<td::int64> load_root_idx(size_t root_i) {
+    if (root_i >= (size_t)info_.root_count) {
       return td::Status::Error(PSTRING() << "bag-of-cell error: invalid root index " << root_i);
     }
     if (!info_.has_roots) {
@@ -391,7 +350,7 @@ class StaticBagOfCellsDbLazyImpl : public StaticBagOfCellsDb {
       return td::Status::Error("bag-of-cell error: wrong data size");
     }
     if (options_.check_crc32c && info_.has_crc32c) {
-      std::string buf(td::narrow_cast<std::size_t>(info_.total_size), '\0');
+      std::string buf(info_.total_size, '\0');
       TRY_RESULT(data, data_.view(td::MutableSlice(buf), 0));
       unsigned crc_computed = td::crc32c(td::Slice{data.ubegin(), data.uend() - 4});
       unsigned crc_stored = td::as<unsigned>(data.uend() - 4);
@@ -417,7 +376,7 @@ class StaticBagOfCellsDbLazyImpl : public StaticBagOfCellsDb {
     std::array<char, 1024> buf;
     auto buf_slice = td::MutableSlice(buf.data(), buf.size());
     for (; index_i_ <= idx; index_i_++) {
-      auto offset = td::narrow_cast<size_t>(info_.data_offset + index_offset_);
+      size_t offset = info_.data_offset + index_offset_;
       if (data_.size() < offset) {
         return td::Status::Error(PSLICE() << "bag-of-cells error: invalid offset " << offset
                                           << " (size=" << data_.size() << ")");
@@ -446,19 +405,11 @@ class StaticBagOfCellsDbLazyImpl : public StaticBagOfCellsDb {
   }
 
   Ref<DataCell> set_data_cell(int idx, Ref<DataCell> cell) {
-    if (/*idx >= info_.root_count || */ !should_cache_cells_.load(std::memory_order_relaxed)) {
+    if (!should_cache_cells_.load(std::memory_order_relaxed)) {
       return cell;
     }
     CHECK(cell.not_null());
     return cells_.store(idx, std::move(cell));
-  }
-
-  Ref<Cell> set_any_cell(int idx, Ref<Cell> cell) {
-    auto data_cell = Ref<DataCell>(cell);
-    if (data_cell.is_null()) {
-      return cell;
-    }
-    return set_data_cell(idx, std::move(data_cell));
   }
 
   td::Result<Ref<Cell>> load_any_cell(int idx) {
@@ -510,7 +461,7 @@ class StaticBagOfCellsDbLazyImpl : public StaticBagOfCellsDb {
     }
     auto* ref_ptr = cell_slice.ubegin() + cell_info.refs_offset;
     for (int k = 0; k < cell_info.refs_cnt; k++, ref_ptr += info_.ref_byte_size) {
-      int ref_idx = td::narrow_cast<int>(info_.read_ref(ref_ptr));
+      TRY_RESULT(ref_idx, td::narrow_cast_safe<int>(info_.read_ref(ref_ptr)));
       if (ref_idx >= info_.cell_count) {
         return td::Status::Error(PSLICE() << "invalid bag-of-cells cell #" << idx << " refers to cell #" << ref_idx
                                           << " which is too big " << td::tag("cell_count", info_.cell_count));

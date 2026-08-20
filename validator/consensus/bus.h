@@ -6,15 +6,18 @@
 
 #pragma once
 
+#include "common/AtomicRef.h"
 #include "consensus/misbehavior.h"
 #include "keyring/keyring.h"
 #include "overlay/overlays.h"
 #include "td/actor/BusRuntime.h"
 #include "ton/ton-types.h"
+#include "validator/collator-scoreboard.hpp"
 
 #include "chain-state.h"
 #include "manager-facade.h"
 #include "types.h"
+#include "validator-registry-watcher.hpp"
 
 namespace ton::validator::consensus {
 
@@ -47,9 +50,14 @@ struct OurLeaderWindowStarted {
   std::string contents_to_string() const;
 };
 
+struct OurLeaderWindowUpcoming {
+  td::uint32 start_slot;
+
+  std::string contents_to_string() const;
+};
+
 struct CandidateGenerated {
   CandidateRef candidate;
-  std::optional<adnl::AdnlNodeIdShort> collator_id;
 
   std::string contents_to_string() const;
 };
@@ -74,7 +82,8 @@ struct ValidationRequest {
 struct IncomingProtocolMessage {
   using LogToDebug = std::true_type;
 
-  PeerValidatorId source;
+  std::optional<PeerValidatorId> source_validator;
+  adnl::AdnlNodeIdShort source;
   ProtocolMessage message;
 
   std::string contents_to_string() const;
@@ -83,17 +92,41 @@ struct IncomingProtocolMessage {
 struct OutgoingProtocolMessage {
   using LogToDebug = std::true_type;
 
-  std::optional<PeerValidatorId> recipient;
+  struct BroadcastToAll {};
+  struct BroadcastToValidators {};
+  struct BroadcastToRandom {
+    size_t count;
+  };
+  struct SendToPeer {
+    adnl::AdnlNodeIdShort peer;
+  };
+
+  using Recipient = std::variant<BroadcastToAll, BroadcastToValidators, BroadcastToRandom, SendToPeer>;
+
+  Recipient recipient;
   ProtocolMessage message;
 
   std::string contents_to_string() const;
 };
 
-struct IncomingOverlayRequest {
+struct IncomingCandidateRequest {
   using LogToDebug = std::true_type;
   using ReturnType = ProtocolMessage;
 
-  PeerValidatorId source;
+  std::optional<PeerValidatorId> source_validator;
+  adnl::AdnlNodeIdShort source;
+  ProtocolMessage request;
+
+  std::string contents_to_string() const;
+  static std::string response_to_string(const ReturnType&);
+};
+
+struct IncomingCollatorRequest {
+  using LogToDebug = std::true_type;
+  using ReturnType = ProtocolMessage;
+
+  std::optional<PeerValidatorId> source_validator;
+  adnl::AdnlNodeIdShort source;
   ProtocolMessage request;
 
   std::string contents_to_string() const;
@@ -104,9 +137,10 @@ struct OutgoingOverlayRequest {
   using LogToDebug = std::true_type;
   using ReturnType = ProtocolMessage;
 
-  PeerValidatorId destination;
+  std::optional<adnl::AdnlNodeIdShort> destination;
   td::Timestamp timeout;
   ProtocolMessage request;
+  td::uint64 max_answer_size;
 
   std::string contents_to_string() const;
   static std::string response_to_string(const ReturnType&);
@@ -137,6 +171,10 @@ struct NoncriticalParamsUpdated {
   std::string contents_to_string() const;
 };
 
+struct ValidatorOptionsUpdated {
+  std::string contents_to_string() const;
+};
+
 struct PrecheckCandidateBroadcast {
   using ReturnType = td::Unit;
 
@@ -161,10 +199,11 @@ class Db {
 
 class Bus : public td::actor::Bus {
  public:
-  using Events = td::TypeList<Start, StopRequested, FinalizeBlock, OurLeaderWindowStarted, CandidateGenerated,
-                              CandidateReceived, ValidationRequest, IncomingProtocolMessage, OutgoingProtocolMessage,
-                              IncomingOverlayRequest, OutgoingOverlayRequest, BlockFinalizedInMasterchain,
-                              MisbehaviorReport, TraceEvent, NoncriticalParamsUpdated, PrecheckCandidateBroadcast>;
+  using Events = td::TypeList<Start, StopRequested, FinalizeBlock, OurLeaderWindowStarted, OurLeaderWindowUpcoming,
+                              CandidateGenerated, CandidateReceived, ValidationRequest, IncomingProtocolMessage,
+                              OutgoingProtocolMessage, IncomingCandidateRequest, IncomingCollatorRequest,
+                              OutgoingOverlayRequest, BlockFinalizedInMasterchain, MisbehaviorReport, TraceEvent,
+                              NoncriticalParamsUpdated, ValidatorOptionsUpdated, PrecheckCandidateBroadcast>;
 
   Bus() = default;
   ~Bus() override {
@@ -172,23 +211,29 @@ class Bus : public td::actor::Bus {
     stop_promise.set_value(td::Unit());
   }
 
-  virtual void populate_collator_schedule() = 0;
+  bool is_validator() const {
+    return local_id.has_value();
+  }
 
   ValidatorSessionId session_id;
 
   ShardIdFull shard;
   td::actor::ActorId<ManagerFacade> manager;
   td::actor::ActorId<keyring::Keyring> keyring;
-  td::Ref<ValidatorManagerOptions> validator_opts;
+  mutable td::AtomicRef<ValidatorManagerOptions> validator_opts;
 
   std::vector<PeerValidator> validator_set;
   ValidatorWeight total_weight;
   ton::CatchainSeqno cc_seqno;
   td::uint32 validator_set_hash;
-  PeerValidator local_id;
+  std::optional<PeerValidator> local_id;
 
-  bool is_validator = true;
-  std::vector<adnl::AdnlNodeIdShort> overlay_members;
+  adnl::AdnlNodeIdShort local_adnl_id;
+  std::vector<adnl::AdnlNodeIdShort> all_overlay_nodes;
+  std::set<adnl::AdnlNodeIdShort> all_current_validators;
+  bool is_collator = false;
+  std::set<adnl::AdnlNodeIdShort> all_collators;
+  td::actor::ActorId<CollatorScoreboard> collator_scoreboard;
 
   NewConsensusConfig config;
 

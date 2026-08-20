@@ -15,39 +15,194 @@
     along with TON Blockchain Library.  If not, see <http://www.gnu.org/licenses/>.
 */
 #include "td/utils/Random.h"
+#include "td/utils/Timer.h"
 #include "ton/ton-io.hpp"
 
 #include "ext-message-pool.hpp"
 #include "external-message.hpp"
 #include "fabric.h"
-#include "transaction.h"
 
 namespace ton::validator {
+namespace {
+
+metrics::ExtMessageAdmissionOutcome admission_outcome(ExtMessageChecker::Failure failure) {
+  switch (failure) {
+    case ExtMessageChecker::Failure::invalid:
+      return metrics::ExtMessageAdmissionOutcome::invalid;
+    case ExtMessageChecker::Failure::state_unavailable:
+      return metrics::ExtMessageAdmissionOutcome::state_unavailable;
+    case ExtMessageChecker::Failure::vm_rejected:
+      return metrics::ExtMessageAdmissionOutcome::vm_rejected;
+    case ExtMessageChecker::Failure::none:
+      return metrics::ExtMessageAdmissionOutcome::internal_error;
+  }
+  UNREACHABLE();
+}
+
+}  // namespace
+
+void ExtMessagePool::init_checkers() {
+  checker_inflight_.assign(NUM_CHECKERS, 0);
+  for (size_t i = 0; i < NUM_CHECKERS; ++i) {
+    checkers_.push_back(td::actor::create_actor<ExtMessageChecker>(PSTRING() << "extmsgcheck" << i, manager_));
+  }
+}
+
 td::actor::Task<ExtMessagePool::CheckResult> ExtMessagePool::check_add_external_message(td::BufferSlice data,
                                                                                         int priority,
                                                                                         bool add_to_mempool) {
+  ++admission_window_.in;
   if (last_masterchain_state_.is_null()) {
+    ++admission_window_.rejected;
+    record_admission(metrics::ExtMessageAdmissionOutcome::not_ready);
     co_return td::Status::Error(ErrorCode::notready, "not ready");
   }
-  auto message = co_await create_ext_message(std::move(data), last_masterchain_state_->get_ext_msg_limits());
+  auto ext_msg_limits = last_masterchain_state_->get_ext_msg_limits();
+  if (data.size() > ext_msg_limits.max_size) {
+    ++admission_window_.rejected;
+    record_admission(metrics::ExtMessageAdmissionOutcome::too_large);
+    co_return td::Status::Error("external message too large, rejecting");
+  }
+  if (checkers_.empty()) {
+    init_checkers();
+  }
+  // Backpressure: bound the number of concurrent checks. Without it, an over-rate burst piles
+  // unbounded work onto the worker/pool mailboxes and the queueing delay alone times every
+  // request out (congestion collapse) while starving the rest of the node of CPU.
+  while (inflight_checks_ >= MAX_INFLIGHT_CHECKS) {
+    if (admission_waiters_.size() >= max_admission_waiters()) {
+      ++admission_window_.rejected;
+      record_admission(metrics::ExtMessageAdmissionOutcome::backpressure);
+      co_return td::Status::Error(ErrorCode::notready, "too many pending external message checks");
+    }
+    auto [task, promise] = td::actor::StartedTask<>::make_bridge();
+    admission_waiters_.push_back(std::move(promise));
+    co_await std::move(task);
+    // Loop: a new arrival may have grabbed the slot between our wakeup and resumption.
+  }
+  ++inflight_checks_;
+  SCOPE_EXIT {
+    release_check_slot();
+  };
+  // The expensive stages (parse, account state fetch — cold celldb reads —, VM execution) run
+  // on a worker; this pool actor stays free to dispatch/finalize other messages meanwhile.
+  size_t worker = next_checker_++ % checkers_.size();
+  ++checker_inflight_[worker];
+  td::Timer check_timer;
+  auto r_checked = co_await td::actor::ask(checkers_[worker].get(), &ExtMessageChecker::check, std::move(data),
+                                           ext_msg_limits, last_masterchain_state_)
+                       .wrap();
+  --checker_inflight_[worker];
+  admission_window_.check_time += check_timer.elapsed();
+  ++admission_window_.checked;
+  if (r_checked.is_error()) {
+    ++total_check_ext_messages_error_;
+    ++admission_window_.rejected;
+    record_admission(metrics::ExtMessageAdmissionOutcome::internal_error);
+    co_return r_checked.move_as_error();
+  }
+  auto check_outcome = r_checked.move_as_ok();
+  if (check_outcome.result.is_error()) {
+    ++total_check_ext_messages_error_;
+    ++admission_window_.rejected;
+    record_admission(admission_outcome(check_outcome.failure));
+    co_return check_outcome.result.move_as_error();
+  }
+  auto checked = check_outcome.result.move_as_ok();
+  auto &t = admission_window_.timings;
+  t.parse += checked.timings.parse;
+  t.fetch_state += checked.timings.fetch_state;
+  t.lookup += checked.timings.lookup;
+  t.vm += checked.timings.vm;
+
+  // Finalize atomically (no suspension) on the pool actor
+  auto message = checked.message;
   WorkchainId wc = message->wc();
   StdSmcAddress addr = message->addr();
-  if (checked_ext_msg_counter_.get_msg_count(wc, addr) >= MAX_EXT_MSG_PER_ADDR) {
-    co_return td::Status::Error(PSTRING() << "too many external messages to address " << wc << ":" << addr.to_hex());
-  }
-  td::optional<td::uint32> msg_seqno;
-  auto result = co_await check_message(message, msg_seqno).wrap();
+  auto finalize = [&]() -> td::Result<CheckResult> {
+    if (checked_ext_msg_counter_.get_msg_count(wc, addr) >= MAX_EXT_MSG_PER_ADDR) {
+      return td::Status::Error(PSTRING() << "too many external messages to address " << wc << ":" << addr.to_hex());
+    }
+    td::actor::StartedTask<> wait_allow_broadcast;
+    auto [task, allow_broadcast_promise] = td::actor::StartedTask<>::make_bridge();
+    allow_broadcast_promise.set_value(td::Unit{});
+    wait_allow_broadcast = std::move(task);
+    if (checked_ext_msg_counter_.inc_msg_count(wc, addr) > MAX_EXT_MSG_PER_ADDR) {
+      return td::Status::Error(PSTRING() << "too many external messages to address " << wc << ":" << addr.to_hex());
+    }
+    return CheckResult{std::move(message), std::move(wait_allow_broadcast)};
+  };
+  auto result = finalize();
   ++(result.is_ok() ? total_check_ext_messages_ok_ : total_check_ext_messages_error_);
+  ++(result.is_ok() ? admission_window_.admitted : admission_window_.rejected);
   if (result.is_error()) {
+    record_admission(metrics::ExtMessageAdmissionOutcome::rate_limited);
     co_return result.move_as_error();
   }
-  if (checked_ext_msg_counter_.inc_msg_count(wc, addr) > MAX_EXT_MSG_PER_ADDR) {
-    co_return td::Status::Error(PSTRING() << "too many external messages to address " << wc << ":" << addr.to_hex());
-  }
+  auto outcome = metrics::ExtMessageAdmissionOutcome::accepted;
   if (add_to_mempool) {
-    add_message_to_mempool(message, priority, msg_seqno);
+    outcome = add_message_to_mempool(checked.message, priority);
   }
+  record_admission(outcome);
   co_return result.move_as_ok();
+}
+
+void ExtMessagePool::record_admission(metrics::ExtMessageAdmissionOutcome outcome) {
+  ++admission_outcomes_[static_cast<size_t>(outcome)];
+}
+
+void ExtMessagePool::record_removal(metrics::ExtMessageRemovalReason reason) {
+  ++removal_reasons_[static_cast<size_t>(reason)];
+}
+
+size_t ExtMessagePool::max_admission_waiters() {
+  double now = td::Time::now();
+  double window = now - rate_window_start_;
+  if (window >= 1.0) {
+    if (window <= 10.0) {
+      check_completion_rate_ = 0.5 * check_completion_rate_ + 0.5 * (double)completions_in_rate_window_ / window;
+    }  // else: stale idle-period data, keep the previous estimate
+    completions_in_rate_window_ = 0;
+    rate_window_start_ = now;
+  }
+  double cap = check_completion_rate_ * MAX_ADMISSION_QUEUE_DELAY;
+  return (size_t)td::clamp(cap, 512.0, (double)MAX_ADMISSION_WAITERS);
+}
+
+void ExtMessagePool::release_check_slot() {
+  ++completions_in_rate_window_;
+  --inflight_checks_;
+  // Wake one waiter per freed slot; it re-checks the limit when it resumes, so this stays
+  // correct (no slot leak) even if the woken request was cancelled while waiting.
+  if (!admission_waiters_.empty()) {
+    auto waiter = std::move(admission_waiters_.front());
+    admission_waiters_.pop_front();
+    waiter.set_value(td::Unit{});
+  }
+}
+
+void ExtMessagePool::log_admission_stats() {
+  auto &w = admission_window_;
+  double dt = td::Time::now() - w.window_start.at();
+  if (w.in > 0 && dt > 0) {
+    size_t busy = 0, inflight = 0;
+    for (size_t n : checker_inflight_) {
+      busy += n > 0;
+      inflight += n;
+    }
+    char buf[320];
+    snprintf(buf, sizeof(buf),
+             "ext admission: in=%.0f/s admitted=%.0f/s rejected=%.0f/s busy_workers=%zu/%zu inflight=%zu wait_q=%zu "
+             "avg_check_ms=%.2f (parse=%.2f state=%.2f lookup=%.2f vm=%.2f)",
+             (double)w.in / dt, (double)w.admitted / dt, (double)w.rejected / dt, busy, checkers_.size(), inflight,
+             admission_waiters_.size(), w.checked ? w.check_time / (double)w.checked * 1e3 : 0.0,
+             w.checked ? w.timings.parse / (double)w.checked * 1e3 : 0.0,
+             w.checked ? w.timings.fetch_state / (double)w.checked * 1e3 : 0.0,
+             w.checked ? w.timings.lookup / (double)w.checked * 1e3 : 0.0,
+             w.checked ? w.timings.vm / (double)w.checked * 1e3 : 0.0);
+    LOG(INFO) << buf;
+  }
+  w = AdmissionWindowStats{};
 }
 
 void ExtMessagePool::install_collator_queue(ShardIdFull shard, std::unique_ptr<ExtMsgCallback> callback) {
@@ -122,7 +277,9 @@ void ExtMessagePool::cleanup_external_messages(ShardIdFull shard) {
       }
     }
     for (auto &id : to_erase) {
-      erase_message(priority, id);
+      if (erase_message(priority, id)) {
+        record_removal(metrics::ExtMessageRemovalReason::expired);
+      }
     }
   }
 }
@@ -131,8 +288,8 @@ void ExtMessagePool::complete_external_messages(std::vector<ExtMessage::Hash> to
                                                 std::vector<ExtMessage::Hash> to_delete) {
   for (auto &hash : to_delete) {
     auto it = ext_messages_hashes_.find(hash);
-    if (it != ext_messages_hashes_.end()) {
-      erase_message(it->second.first, it->second.second);
+    if (it != ext_messages_hashes_.end() && erase_message(it->second.first, it->second.second)) {
+      record_removal(metrics::ExtMessageRemovalReason::filtered);
     }
   }
   for (auto &hash : to_delay) {
@@ -141,17 +298,26 @@ void ExtMessagePool::complete_external_messages(std::vector<ExtMessage::Hash> to
       int priority = it->second.first;
       auto msg_id = it->second.second;
       auto &msgs = ext_msgs_[priority];
-      auto msg_opt = msgs.ext_messages_.find(msg_id);
-      if (msg_opt && msgs.ext_messages_.size() < SOFT_MEMPOOL_LIMIT && msg_opt.value()->can_postpone()) {
-        msg_opt.value()->postpone();
-      } else {
-        erase_message(priority, msg_id);
+      auto msg = msgs.ext_messages_.find(msg_id);
+      if (!msg) {
+        continue;
+      }
+      bool can_postpone = msg.value()->can_postpone();
+      if (can_postpone && msgs.ext_messages_.size() < SOFT_MEMPOOL_LIMIT) {
+        msg.value()->postpone();
+        continue;
+      }
+      if (erase_message(priority, msg_id)) {
+        record_removal(can_postpone ? metrics::ExtMessageRemovalReason::pool_pressure
+                                    : metrics::ExtMessageRemovalReason::rejected_final);
       }
     }
   }
 }
 
-void ExtMessagePool::erase_external_messages(std::vector<ExtMessage::Hash> to_delete) {
+void ExtMessagePool::erase_external_messages(BlockIdExt block_id, td::uint64 applied_count,
+                                             std::vector<ExtMessage::Hash> to_delete) {
+  (block_id.is_masterchain() ? applied_ext_messages_master_ : applied_ext_messages_shard_) += applied_count;
   applied_ext_msgs_delete_requests_ += to_delete.size();
   for (auto &hash : to_delete) {
     auto it = ext_messages_hashes_norm_.find(hash);
@@ -160,13 +326,14 @@ void ExtMessagePool::erase_external_messages(std::vector<ExtMessage::Hash> to_de
       for (const auto &message_id : ids) {
         if (erase_message(message_id.priority, message_id.id)) {
           ++applied_ext_msgs_deleted_;
+          record_removal(metrics::ExtMessageRemovalReason::applied);
         }
       }
     }
   }
 }
 
-bool ExtMessagePool::erase_message(int priority, const MessageId &id) {
+bool ExtMessagePool::erase_message(int priority, MessageId id) {
   auto it_priority = ext_msgs_.find(priority);
   if (it_priority == ext_msgs_.end()) {
     return false;
@@ -177,8 +344,10 @@ bool ExtMessagePool::erase_message(int priority, const MessageId &id) {
     return false;
   }
 
-  auto address = msg_opt.value()->address();
-  auto hash_norm = msg_opt.value()->hash_norm;
+  auto message = msg_opt.value();
+  auto address = message->address();
+  auto hash_norm = message->hash_norm;
+  unlink_message(message.get());
   msgs.ext_addr_messages_[address].erase(id.hash);
   msgs.ext_messages_ = msgs.ext_messages_.erase(id);
   ext_messages_hashes_.erase(id.hash);
@@ -194,15 +363,37 @@ bool ExtMessagePool::erase_message(int priority, const MessageId &id) {
 }
 
 std::vector<std::pair<std::string, std::string>> ExtMessagePool::prepare_stats() {
+  auto stats = get_metrics_snapshot();
   std::vector<std::pair<std::string, std::string>> vec;
-  vec.emplace_back("total.ext_msg_check",
-                   PSTRING() << "ok:" << total_check_ext_messages_ok_ << " error:" << total_check_ext_messages_error_);
+  vec.emplace_back("total.ext_msg_check", PSTRING() << "ok:" << stats.check_ok << " error:" << stats.check_error);
   vec.emplace_back("total.ext_msg_applied_cleanup", PSTRING() << "requested:" << applied_ext_msgs_delete_requests_
                                                               << " deleted:" << applied_ext_msgs_deleted_);
   return vec;
 }
 
+ExtMessagePool::MetricsSnapshot ExtMessagePool::get_metrics_snapshot() {
+  double oldest_age = 0.0;
+  if (oldest_ext_message_ != nullptr) {
+    oldest_age = std::max(0.0, MempoolMsg::TTL - oldest_ext_message_->delete_at.in());
+  }
+  return {
+      .pending_ext_messages = static_cast<td::uint64>(ext_messages_hashes_.size()),
+      .oldest_ext_message_age_seconds = oldest_age,
+      .check_ok = total_check_ext_messages_ok_,
+      .check_error = total_check_ext_messages_error_,
+      .admission = admission_outcomes_,
+      .removed = removal_reasons_,
+      .applied_master = applied_ext_messages_master_,
+      .applied_shard = applied_ext_messages_shard_,
+  };
+}
+
 void ExtMessagePool::alarm() {
+  if (admission_stats_at_.is_in_past()) {
+    log_admission_stats();
+    admission_stats_at_ = td::Timestamp::in(ADMISSION_STATS_PERIOD);
+  }
+  alarm_timestamp().relax(admission_stats_at_);
   if (cleanup_mempool_at_.is_in_past()) {
     cleanup_external_messages(ShardIdFull{masterchainId, shardIdAll});
     cleanup_external_messages(ShardIdFull{basechainId, shardIdAll});
@@ -218,38 +409,40 @@ void ExtMessagePool::alarm() {
   });
 }
 
-void ExtMessagePool::add_message_to_mempool(td::Ref<ExtMessage> message, int priority,
-                                            td::optional<td::uint32> msg_seqno) {
+metrics::ExtMessageAdmissionOutcome ExtMessagePool::add_message_to_mempool(td::Ref<ExtMessage> message, int priority) {
   WorkchainId wc = message->wc();
   StdSmcAddress addr = message->addr();
   auto &msgs = ext_msgs_[priority];
   if (msgs.ext_messages_.size() > opts_->max_mempool_num()) {
     LOG(INFO) << "cannot add message addr=" << wc << ":" << addr.to_hex() << " prio=" << priority
               << " to mempool: mempool is full (limit=" << opts_->max_mempool_num() << ")";
-    return;
+    return metrics::ExtMessageAdmissionOutcome::pool_full;
   }
   auto msg = std::make_shared<MempoolMsg>(message);
-  msg->msg_seqno = msg_seqno;
   MessageId id{message->shard(), message->hash()};
   auto address = msg->address();
   auto it = msgs.ext_addr_messages_.find(address);
   if (it != msgs.ext_addr_messages_.end() && it->second.size() >= PER_ADDRESS_LIMIT) {
     LOG(INFO) << "cannot add message addr=" << wc << ":" << addr.to_hex() << " prio=" << priority
               << " to mempool: per address limit reached (limit=" << PER_ADDRESS_LIMIT << ")";
-    return;
+    return metrics::ExtMessageAdmissionOutcome::address_full;
   }
-  auto it2 = ext_messages_hashes_.find(id.hash);
-  if (it2 != ext_messages_hashes_.end()) {
-    int old_priority = it2->second.first;
+  bool reprioritized = false;
+  auto existing = ext_messages_hashes_.find(id.hash);
+  if (existing != ext_messages_hashes_.end()) {
+    int old_priority = existing->second.first;
     if (old_priority >= priority) {
       LOG(INFO) << "cannot add message addr=" << wc << ":" << addr.to_hex() << " prio=" << priority
                 << " to mempool: already exists";
-      return;
+      return metrics::ExtMessageAdmissionOutcome::duplicate;
     }
     erase_message(old_priority, id);
+    reprioritized = true;
   }
   auto hash_norm = msg->hash_norm;
+  auto *msg_ptr = msg.get();
   msgs.ext_messages_ = msgs.ext_messages_.insert(id, std::move(msg));
+  link_message(msg_ptr);
   msgs.ext_addr_messages_[address].emplace(id.hash, id);
   ext_messages_hashes_[id.hash] = {priority, id};
   ext_messages_hashes_norm_[hash_norm].insert(NormalizedMessageId{priority, id});
@@ -263,109 +456,33 @@ void ExtMessagePool::add_message_to_mempool(td::Ref<ExtMessage> message, int pri
     }
     return false;
   });
+  return reprioritized ? metrics::ExtMessageAdmissionOutcome::reprioritized
+                       : metrics::ExtMessageAdmissionOutcome::accepted;
 }
 
-td::actor::Task<ExtMessagePool::CheckResult> ExtMessagePool::check_message(td::Ref<ExtMessage> message,
-                                                                           td::optional<td::uint32> &msg_seqno) {
-  WorkchainId wc = message->wc();
-  StdSmcAddress addr = message->addr();
-  auto [shard_acc, utime, lt, config] = co_await run_fetch_account_state(wc, addr, manager_);
-  bool special = wc == masterchainId && config->is_special_smartcontract(addr);
-  block::Account acc;
-  if (!acc.unpack(shard_acc, utime, special)) {
-    co_return td::Status::Error(PSLICE() << "Failed to unpack account state");
+void ExtMessagePool::link_message(MempoolMsg *message) {
+  message->older = newest_ext_message_;
+  if (newest_ext_message_ != nullptr) {
+    newest_ext_message_->newer = message;
+  } else {
+    oldest_ext_message_ = message;
   }
-  acc.block_lt = lt;
-
-  auto [wait_allow_broadcast, allow_broadcast_promise] = td::actor::StartedTask<>::make_bridge();
-  CheckResult check_result{.message = message, .wait_allow_broadcast = std::move(wait_allow_broadcast)};
-
-  const WalletMessageProcessor *wallet =
-      acc.code.not_null() ? WalletMessageProcessor::get(acc.code->get_hash().bits()) : nullptr;
-  if (wallet != nullptr) {
-    msg_seqno = co_await check_message_to_wallet(message, wallet, std::move(acc), utime, lt, std::move(config),
-                                                 std::move(allow_broadcast_promise));
-    co_return check_result;
-  }
-  wallets_.erase({wc, addr});
-  co_await ExtMessageQ::run_message_on_account(wc, &acc, utime, lt + 1, message->root_cell(), std::move(config));
-  allow_broadcast_promise.set_value(td::Unit{});
-  co_return check_result;
+  newest_ext_message_ = message;
 }
 
-td::Result<td::uint32> ExtMessagePool::check_message_to_wallet(td::Ref<ExtMessage> message,
-                                                               const WalletMessageProcessor *wallet, block::Account acc,
-                                                               UnixTime utime, LogicalTime lt,
-                                                               std::unique_ptr<block::ConfigInfo> config,
-                                                               td::Promise<td::Unit> allow_broadcast_promise) {
-  WorkchainId wc = message->wc();
-  StdSmcAddress addr = message->addr();
-  LOG(DEBUG) << "Checking external message to " << wc << ":" << addr.to_hex() << ", " << wallet->name();
-  TRY_RESULT(wallet_seqno, wallet->get_wallet_seqno(acc.data));
-  auto &wallet_info = wallets_[{wc, addr}];
-  SCOPE_EXIT {
-    if (wallet_info.messages.empty()) {
-      wallets_.erase({wc, addr});
-    }
-  };
-  wallet_info.process_messages(wallet_seqno, utime);
-  TRY_RESULT(parsed_message, wallet->parse_message(message->root_cell()));
-  auto [msg_seqno, msg_valid_until] = parsed_message;
-  LOG(DEBUG) << "External message to " << wallet->name() << ": msg_seqno=" << msg_seqno
-             << ", msg_ttl=" << msg_valid_until << ", wallet_seqno=" << wallet_seqno;
-  if (msg_valid_until <= (UnixTime)td::Clocks::system()) {
-    return td::Status::Error("valid_until is in the past");
+void ExtMessagePool::unlink_message(MempoolMsg *message) {
+  if (message->older != nullptr) {
+    message->older->newer = message->newer;
+  } else {
+    oldest_ext_message_ = message->newer;
   }
-  if (msg_seqno < wallet_seqno) {
-    return td::Status::Error(PSTRING() << "Too old seqno: msg_seqno=" << msg_seqno
-                                       << ", wallet_seqno=" << wallet_seqno);
+  if (message->newer != nullptr) {
+    message->newer->older = message->older;
+  } else {
+    newest_ext_message_ = message->older;
   }
-  if (msg_seqno - wallet_seqno > MAX_WALLET_SEQNO_DIFF) {
-    return td::Status::Error(PSTRING() << "Too new seqno: msg_seqno=" << msg_seqno
-                                       << ", wallet_seqno=" << wallet_seqno);
-  }
-  if (wallet_info.messages.contains(msg_seqno)) {
-    return td::Status::Error(PSTRING() << "Duplicate msg_seqno " << msg_seqno);
-  }
-  TRY_RESULT_ASSIGN(acc.data, wallet->set_wallet_seqno(acc.data, msg_seqno));
-  acc.storage_dict_hash = acc.orig_storage_dict_hash = {};
-  TRY_STATUS(ExtMessageQ::run_message_on_account(wc, &acc, utime, lt + 1, message->root_cell(), std::move(config)));
-  wallet_info.messages[msg_seqno] =
-      WalletMessageInfo{.valid_until = msg_valid_until, .allow_broadcast_promise = std::move(allow_broadcast_promise)};
-  wallet_info.process_messages(wallet_seqno, utime);
-  LOG(DEBUG) << "Checked external message to " << wc << ":" << addr.to_hex() << ", " << wallet->name();
-  return msg_seqno;
-}
-
-void ExtMessagePool::WalletInfo::process_messages(td::uint32 wallet_seqno, UnixTime utime) {
-  for (auto it = messages.begin(); it != messages.end();) {
-    auto &[seqno, message] = *it;
-    if (seqno < wallet_seqno) {
-      if (message.allow_broadcast_promise) {
-        message.allow_broadcast_promise.set_error(
-            td::Status::Error(PSTRING() << "Too old seqno: msg_seqno=" << seqno << ", wallet_seqno=" << wallet_seqno));
-      }
-      it = messages.erase(it);
-      continue;
-    }
-    if (message.valid_until <= utime) {
-      if (message.allow_broadcast_promise) {
-        message.allow_broadcast_promise.set_error(td::Status::Error("valid_until is in the past"));
-      }
-      it = messages.erase(it);
-      continue;
-    }
-    ++it;
-  }
-  for (td::uint32 seqno = wallet_seqno;; ++seqno) {
-    auto it = messages.find(seqno);
-    if (it == messages.end()) {
-      break;
-    }
-    if (it->second.allow_broadcast_promise) {
-      it->second.allow_broadcast_promise.set_value(td::Unit{});
-    }
-  }
+  message->older = nullptr;
+  message->newer = nullptr;
 }
 
 size_t ExtMessagePool::CheckedExtMsgCounter::get_msg_count(WorkchainId wc, StdSmcAddress addr) {

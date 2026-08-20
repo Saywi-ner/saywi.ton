@@ -24,7 +24,6 @@
 #include "keys/keys.hpp"
 #include "metrics/prometheus-exporter.h"
 #include "quic/quic-sender.h"
-#include "rldp/rldp.h"
 #include "rldp2/rldp.h"
 #include "td/utils/OptionParser.h"
 #include "td/utils/Random.h"
@@ -60,7 +59,7 @@ ton::PublicKey client_public_key(td::uint32 client_id = 0) {
 }  // namespace
 
 enum class Mode { loopback, server, client, both };
-enum class Protocol { rldp1, rldp2, quic };
+enum class Protocol { rldp2, quic };
 
 struct Config {
   Mode mode = Mode::loopback;
@@ -78,6 +77,9 @@ struct Config {
   bool enable_mmsg = true;
   ton::quic::CongestionControlAlgo cc_algo = ton::quic::CongestionControlAlgo::Bbr;
   bool prometheus = false;
+  bool no_limits = false;
+  std::optional<size_t> ack_thresh;
+  std::optional<double> max_ack_delay_seconds;
 
   // Network mode options
   td::IPAddress local_addr;
@@ -87,14 +89,30 @@ struct Config {
 
 const char* protocol_name(Protocol p) {
   switch (p) {
-    case Protocol::rldp1:
-      return "rldp1";
     case Protocol::rldp2:
       return "rldp2";
     case Protocol::quic:
       return "quic";
   }
   return "unknown";
+}
+
+// --no-limits lifts the per-peer-address admission limits. A benchmark drives every connection from
+// one address, so the defaults (10 new connections per 0.2s, 1000 concurrent) throttle the load
+// generator rather than the code under test.
+ton::quic::QuicServer::Options quic_options(const Config& config) {
+  ton::quic::QuicServer::Options options{.enable_gso = config.enable_gso,
+                                         .enable_gro = config.enable_gro,
+                                         .enable_mmsg = config.enable_mmsg,
+                                         .cc_algo = config.cc_algo};
+  options.ack_thresh = config.ack_thresh;
+  options.max_ack_delay_seconds = config.max_ack_delay_seconds;
+  if (config.no_limits) {
+    options.flood_control = std::nullopt;
+    options.new_connection_rate_limit_capacity = 1000000;
+    options.new_connection_rate_limit_period = 0.000001;
+  }
+  return options;
 }
 
 // Message format: [header...][payload...][crc32:4]
@@ -317,7 +335,6 @@ void run_loopback(Config config) {
   td::actor::ActorOwn<ton::keyring::Keyring> keyring;
   td::actor::ActorOwn<ton::adnl::TestLoopbackNetworkManager> network_manager;
   td::actor::ActorOwn<ton::adnl::Adnl> adnl;
-  td::actor::ActorOwn<ton::rldp::Rldp> rldp1;
   td::actor::ActorOwn<ton::rldp2::Rldp> rldp2;
   td::actor::ActorOwn<ton::quic::QuicSender> quic_sender;
   td::actor::ActorOwn<BenchmarkRunner> runner;
@@ -333,9 +350,6 @@ void run_loopback(Config config) {
     td::actor::send_closure(adnl, &ton::adnl::Adnl::register_network_manager, network_manager.get());
 
     auto max_size = std::max(config.query_size, config.response_size) + 1024;
-
-    rldp1 = ton::rldp::Rldp::create(adnl.get());
-    td::actor::send_closure(rldp1, &ton::rldp::Rldp::set_default_mtu, (td::uint64)max_size);
 
     rldp2 = ton::rldp2::Rldp::create(adnl.get());
     td::actor::send_closure(rldp2, &ton::rldp2::Rldp::set_default_mtu, (td::uint64)max_size);
@@ -355,8 +369,6 @@ void run_loopback(Config config) {
     td::actor::send_closure(adnl, &ton::adnl::Adnl::add_id, ton::adnl::AdnlNodeIdFull{pub1}, addr, td::uint8(0));
     td::actor::send_closure(adnl, &ton::adnl::Adnl::add_id, ton::adnl::AdnlNodeIdFull{pub2}, addr, td::uint8(0));
 
-    td::actor::send_closure(rldp1, &ton::rldp::Rldp::add_id, src);
-    td::actor::send_closure(rldp1, &ton::rldp::Rldp::add_id, dst);
     td::actor::send_closure(rldp2, &ton::rldp2::Rldp::add_id, src);
     td::actor::send_closure(rldp2, &ton::rldp2::Rldp::add_id, dst);
 
@@ -368,11 +380,7 @@ void run_loopback(Config config) {
     // Create QUIC sender for loopback testing
     quic_sender = td::actor::create_actor<ton::quic::QuicSender>(
         "quic", td::actor::actor_dynamic_cast<ton::adnl::AdnlPeerTable>(adnl.get()), keyring.get());
-    td::actor::send_closure(quic_sender, &ton::quic::QuicSender::set_quic_options,
-                            ton::quic::QuicServer::Options{.enable_gso = config.enable_gso,
-                                                           .enable_gro = config.enable_gro,
-                                                           .enable_mmsg = config.enable_mmsg,
-                                                           .cc_algo = config.cc_algo});
+    td::actor::send_closure(quic_sender, &ton::quic::QuicSender::set_quic_options, quic_options(config));
     // Add both local IDs to QUIC sender
     td::actor::send_closure(quic_sender, &ton::quic::QuicSender::add_id, src);
     td::actor::send_closure(quic_sender, &ton::quic::QuicSender::add_id, dst);
@@ -385,9 +393,6 @@ void run_loopback(Config config) {
 
     td::actor::ActorId<ton::adnl::AdnlSenderInterface> sender_id;
     switch (config.protocol) {
-      case Protocol::rldp1:
-        sender_id = rldp1.get();
-        break;
       case Protocol::rldp2:
         sender_id = rldp2.get();
         break;
@@ -412,7 +417,6 @@ void run_server(Config config) {
   td::actor::ActorOwn<ton::keyring::Keyring> keyring;
   td::actor::ActorOwn<ton::adnl::AdnlNetworkManager> network_manager;
   td::actor::ActorOwn<ton::adnl::Adnl> adnl;
-  td::actor::ActorOwn<ton::rldp::Rldp> rldp1;
   td::actor::ActorOwn<ton::rldp2::Rldp> rldp2;
   td::actor::ActorOwn<ton::quic::QuicSender> quic_sender;
   td::actor::ActorOwn<StatsReporter> stats_reporter;
@@ -424,8 +428,6 @@ void run_server(Config config) {
       addr.init_host_port("127.0.0.1:19777").ensure();
       exporter = ton::PrometheusExporter::create();
       td::actor::send_closure(exporter, &ton::PrometheusExporter::listen, addr);
-      td::actor::send_closure(exporter, &ton::PrometheusExporter::register_collector<ton::PrometheusExporter>,
-                              exporter.get());
     }
     keyring = ton::keyring::Keyring::create(db_root);
     network_manager = ton::adnl::AdnlNetworkManager::create(static_cast<td::uint16>(config.local_addr.get_port()));
@@ -451,11 +453,7 @@ void run_server(Config config) {
 
     auto max_size = std::max(config.query_size, config.response_size) + 1024;
 
-    // Start RLDP v1 and v2
-    rldp1 = ton::rldp::Rldp::create(adnl.get());
-    td::actor::send_closure(rldp1, &ton::rldp::Rldp::set_default_mtu, (td::uint64)max_size);
-    td::actor::send_closure(rldp1, &ton::rldp::Rldp::add_id, local_id);
-
+    // Start RLDP v2
     rldp2 = ton::rldp2::Rldp::create(adnl.get());
     td::actor::send_closure(rldp2, &ton::rldp2::Rldp::set_default_mtu, (td::uint64)max_size);
     td::actor::send_closure(rldp2, &ton::rldp2::Rldp::add_id, local_id);
@@ -463,16 +461,19 @@ void run_server(Config config) {
     // Start QUIC sender (uses ADNL keys for TLS via RPK)
     quic_sender = td::actor::create_actor<ton::quic::QuicSender>(
         "quic", td::actor::actor_dynamic_cast<ton::adnl::AdnlPeerTable>(adnl.get()), keyring.get());
-    td::actor::send_closure(quic_sender, &ton::quic::QuicSender::set_quic_options,
-                            ton::quic::QuicServer::Options{.enable_gso = config.enable_gso,
-                                                           .enable_gro = config.enable_gro,
-                                                           .enable_mmsg = config.enable_mmsg,
-                                                           .cc_algo = config.cc_algo});
+    td::actor::send_closure(quic_sender, &ton::quic::QuicSender::set_quic_options, quic_options(config));
     // Use send_lambda to properly start the coroutine task
     td::actor::send_closure(quic_sender, &ton::quic::QuicSender::add_id, local_id);
-    if (config.prometheus)
-      td::actor::send_closure(exporter, &ton::PrometheusExporter::register_collector<ton::quic::QuicSender>,
-                              quic_sender.get());
+    if (config.prometheus) {
+      td::actor::send_closure(exporter, &ton::PrometheusExporter::add<ton::adnl::AdnlNetworkManager>,
+                              network_manager.get(), &ton::adnl::AdnlNetworkManager::collect);
+      td::actor::send_closure(exporter, &ton::PrometheusExporter::add<ton::adnl::Adnl>, adnl.get(),
+                              &ton::adnl::Adnl::collect);
+      td::actor::send_closure(exporter, &ton::PrometheusExporter::add<ton::rldp2::Rldp>, rldp2.get(),
+                              &ton::rldp2::Rldp::collect);
+      td::actor::send_closure(exporter, &ton::PrometheusExporter::add<ton::quic::QuicSender>, quic_sender.get(),
+                              &ton::quic::QuicSender::collect);
+    }
 
     td::actor::send_closure(adnl, &ton::adnl::Adnl::subscribe, local_id, "B",
                             std::make_unique<Server>(config.response_size));
@@ -496,7 +497,6 @@ void run_client(Config config) {
   td::actor::ActorOwn<ton::keyring::Keyring> keyring;
   td::actor::ActorOwn<ton::adnl::AdnlNetworkManager> network_manager;
   td::actor::ActorOwn<ton::adnl::Adnl> adnl;
-  td::actor::ActorOwn<ton::rldp::Rldp> rldp1;
   td::actor::ActorOwn<ton::rldp2::Rldp> rldp2;
   td::actor::ActorOwn<ton::quic::QuicSender> quic_sender;
   td::actor::ActorOwn<BenchmarkRunner> runner;
@@ -512,8 +512,6 @@ void run_client(Config config) {
       addr.init_host_port("127.0.0.1:29777").ensure();
       exporter = ton::PrometheusExporter::create();
       td::actor::send_closure(exporter, &ton::PrometheusExporter::listen, addr);
-      td::actor::send_closure(exporter, &ton::PrometheusExporter::register_collector<ton::PrometheusExporter>,
-                              exporter.get());
     }
 
     keyring = ton::keyring::Keyring::create(db_root);
@@ -543,26 +541,25 @@ void run_client(Config config) {
 
     auto max_size = std::max(config.query_size, config.response_size) + 1024;
 
-    rldp1 = ton::rldp::Rldp::create(adnl.get());
-    td::actor::send_closure(rldp1, &ton::rldp::Rldp::set_default_mtu, (td::uint64)max_size);
-    td::actor::send_closure(rldp1, &ton::rldp::Rldp::add_id, src);
-
     rldp2 = ton::rldp2::Rldp::create(adnl.get());
     td::actor::send_closure(rldp2, &ton::rldp2::Rldp::set_default_mtu, (td::uint64)max_size);
     td::actor::send_closure(rldp2, &ton::rldp2::Rldp::add_id, src);
 
     quic_sender = td::actor::create_actor<ton::quic::QuicSender>(
         "quic", td::actor::actor_dynamic_cast<ton::adnl::AdnlPeerTable>(adnl.get()), keyring.get());
-    td::actor::send_closure(quic_sender, &ton::quic::QuicSender::set_quic_options,
-                            ton::quic::QuicServer::Options{.enable_gso = config.enable_gso,
-                                                           .enable_gro = config.enable_gro,
-                                                           .enable_mmsg = config.enable_mmsg,
-                                                           .cc_algo = config.cc_algo});
+    td::actor::send_closure(quic_sender, &ton::quic::QuicSender::set_quic_options, quic_options(config));
     // Use send_lambda to properly start the coroutine task
     td::actor::send_closure(quic_sender, &ton::quic::QuicSender::add_id, src);
-    if (config.prometheus)
-      td::actor::send_closure(exporter, &ton::PrometheusExporter::register_collector<ton::quic::QuicSender>,
-                              quic_sender.get());
+    if (config.prometheus) {
+      td::actor::send_closure(exporter, &ton::PrometheusExporter::add<ton::adnl::AdnlNetworkManager>,
+                              network_manager.get(), &ton::adnl::AdnlNetworkManager::collect);
+      td::actor::send_closure(exporter, &ton::PrometheusExporter::add<ton::adnl::Adnl>, adnl.get(),
+                              &ton::adnl::Adnl::collect);
+      td::actor::send_closure(exporter, &ton::PrometheusExporter::add<ton::rldp2::Rldp>, rldp2.get(),
+                              &ton::rldp2::Rldp::collect);
+      td::actor::send_closure(exporter, &ton::PrometheusExporter::add<ton::quic::QuicSender>, quic_sender.get(),
+                              &ton::quic::QuicSender::collect);
+    }
 
     stats_reporter = td::actor::create_actor<StatsReporter>("quic-stats-client", quic_sender.get(), "client-periodic",
                                                             config.protocol == Protocol::quic, 10.0);
@@ -580,9 +577,6 @@ void run_client(Config config) {
 
     td::actor::ActorId<ton::adnl::AdnlSenderInterface> sender_id;
     switch (config.protocol) {
-      case Protocol::rldp1:
-        sender_id = rldp1.get();
-        break;
       case Protocol::rldp2:
         sender_id = rldp2.get();
         break;
@@ -637,10 +631,6 @@ int main(int argc, char* argv[]) {
   p.add_option('v', "verbosity", "set verbosity level", [&](td::Slice arg) {
     int v = VERBOSITY_NAME(FATAL) + td::to_integer<int>(arg);
     SET_VERBOSITY_LEVEL(v);
-  });
-  p.add_checked_option('\0', "rldp1", "use RLDP v1", [&]() {
-    config.protocol = Protocol::rldp1;
-    return td::Status::OK();
   });
   p.add_checked_option('\0', "rldp2", "use RLDP v2 (default)", [&]() {
     config.protocol = Protocol::rldp2;
@@ -732,6 +722,19 @@ int main(int argc, char* argv[]) {
     TRY_STATUS(config.server_addr.init_host_port(arg.str()));
     return td::Status::OK();
   });
+  p.add_checked_option('\0', "ack-thresh", "ngtcp2 immediate-ack packet threshold (default 32)", [&](td::Slice arg) {
+    TRY_RESULT(v, td::to_integer_safe<td::uint32>(arg));
+    config.ack_thresh = v;
+    return td::Status::OK();
+  });
+  p.add_checked_option('\0', "max-ack-delay-ms", "advertised max ack delay in ms (default 10)", [&](td::Slice arg) {
+    config.max_ack_delay_seconds = td::to_double(arg) / 1000.0;
+    return td::Status::OK();
+  });
+  p.add_checked_option('\0', "no-limits", "disable per-address connection rate/flood limits (bench only)", [&]() {
+    config.no_limits = true;
+    return td::Status::OK();
+  });
   p.add_checked_option('p', "prometheus", "enable prometheus exporter", [&]() {
     config.prometheus = true;
     return td::Status::OK();
@@ -741,6 +744,12 @@ int main(int argc, char* argv[]) {
   if (S.is_error()) {
     LOG(ERROR) << "Failed to parse options: " << S.error();
     std::_Exit(1);
+  }
+
+  // Actor and worker accounting adds hot-path work, so it rides --prometheus rather than being on
+  // by default. A plain benchmark run keeps that accounting disabled.
+  if (config.prometheus) {
+    td::actor::set_debug(true);
   }
 
   // Set default addresses

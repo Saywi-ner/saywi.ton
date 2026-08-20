@@ -262,6 +262,7 @@ class ValidateQuery : public td::actor::Actor {
   std::function<td::Ref<vm::Cell>(const td::Bits256&)> storage_stat_cache_;
   std::vector<std::pair<td::Ref<vm::Cell>, td::uint32>> storage_stat_cache_update_;
 
+  bool short_dequeue_records_ = false;
   bool msg_metadata_enabled_ = false;
   bool deferring_messages_enabled_ = false;
   bool store_out_msg_queue_size_ = false;
@@ -286,6 +287,7 @@ class ValidateQuery : public td::actor::Actor {
   bool soft_reject_query(std::string error, td::BufferSlice reason = {});
   void alarm() override;
   void start_up() override;
+  void tear_down() override;
 
   void load_prev_states();
 
@@ -484,7 +486,7 @@ class ValidateQuery : public td::actor::Actor {
   }
 
   ValidationStats stats_;
-  void record_stats_and_stop(bool valid, std::string error_message = "");
+  void record_stats();
 };
 
 }  // namespace validator
