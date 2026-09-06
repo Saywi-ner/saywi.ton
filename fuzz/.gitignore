@@ -2,12 +2,17 @@
 fuzz_boc
 fuzz_message
 fuzz_vm
+fuzz_vm_diff
+fuzz_config
 *.o
 *.a
 obj/
 corpus/
 corpus_msg/
 corpus_vm/
+corpus_vmdiff/
+corpus_config/
+divergences/
 artifacts/
 crash-*
 leak-*
