@@ -1,11 +1,13 @@
 # Build output and fuzzing runtime data — do not track
 fuzz_boc
 fuzz_message
+fuzz_vm
 *.o
 *.a
 obj/
 corpus/
 corpus_msg/
+corpus_vm/
 artifacts/
 crash-*
 leak-*
