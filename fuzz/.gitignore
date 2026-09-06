@@ -1,0 +1,10 @@
+# Build output and fuzzing runtime data — do not track
+fuzz_boc
+*.o
+*.a
+corpus/
+artifacts/
+crash-*
+leak-*
+timeout-*
+oom-*
